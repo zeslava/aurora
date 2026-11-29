@@ -22,6 +22,12 @@
 
   const save = async () => {
     if (saving) return;
+    // Значение не менялось — закрываем без запроса, чтобы не сбрасывать
+    // синхронизацию TMDB при простом открытии редактора
+    if (value === (media.custom_title ?? media.title)) {
+      editing = false;
+      return;
+    }
     saving = true;
     error = '';
     try {

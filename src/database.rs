@@ -1646,6 +1646,8 @@ mod tests {
                 );
             }
 
+            // Пользовательское название имеет приоритет над переводом TMDB
+            // во всех списках: библиотека, детали и «Продолжить просмотр».
             db.set_custom_title(&item, Some("Моё название"))
                 .await
                 .unwrap();
@@ -1656,10 +1658,35 @@ mod tests {
                 db.get_media_item_by_id(&item).await.unwrap().unwrap().title,
                 "Моё название"
             );
+            assert_eq!(
+                db.get_media_items(Some(&media_type)).await.unwrap()[0].title,
+                "Моё название"
+            );
+            let continuing = db.get_continue_watching(user, 10).await.unwrap();
+            assert!(
+                continuing
+                    .iter()
+                    .any(|c| c.title == "Моё название" && c.media_type == media_type)
+            );
+            // Убрано пользовательское название — показывается TMDB-название.
             db.set_custom_title(&item, None).await.unwrap();
             assert_eq!(
                 db.get_media_item_by_id(&item).await.unwrap().unwrap().title,
                 "Шрек"
+            );
+            // Без совпадения в TMDB пользовательское название показывается.
+            db.mark_tmdb_synced(&item, "ru-RU").await.unwrap();
+            db.set_custom_title(&item, Some("Моё название"))
+                .await
+                .unwrap();
+            assert_eq!(
+                db.get_media_item_by_id(&item).await.unwrap().unwrap().title,
+                "Моё название"
+            );
+            db.set_custom_title(&item, None).await.unwrap();
+            assert_eq!(
+                db.get_media_item_by_id(&item).await.unwrap().unwrap().title,
+                "Shrek"
             );
 
             // Пустой перевод не скрывает исходное название.
