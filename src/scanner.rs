@@ -391,7 +391,7 @@ fn trim_brackets(raw: &str) -> String {
 fn noise_pattern() -> &'static Regex {
     static NOISE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?i)\b(2160[pi]|1080[pi]|720[pi]|576[pi]|480[pi]|4k|uhd|blu[ -]?ray|bd[ -]?remux|b[dr]rip|dvdrip|dvdscr|dvd|dcprip|web[ -]?dl[ -]?rip|web[ -]?dl|web[ -]?rip|hdrip|hdtv|camrip|tvrip|satrip|iptvrip|remux|x[ -]?26[45]|hevc|avc|h[ -]?26[45]|xvid|divx|e[ -]?ac[ -]?3|ac[ -]?3|ddp(?:[ -]?\d)?|dd\+(?:\d)?|dts|truehd|aac|mp3|10[ -]?bit|hdr(?:10)?|dolby[ -]?vision|open[ -]?matte)\b",
+            r"(?i)\b(2160[pi]|1080[pi]|720[pi]|576[pi]|480[pi]|4k|uhd|blu[ -]?ray|bd[ -]?remux|bd[ -]?rip|b[dr]rip|dvdrip|dvdscr|dvd|dcprip|web[ -]?dl[ -]?rip|web[ -]?dl|web[ -]?rip|hdrip|hdtv|camrip|tvrip|satrip|iptvrip|remux|x[ -]?26[45]|hevc|avc|h[ -]?26[45]|xvid|divx|e[ -]?ac[ -]?3|ac[ -]?3|ddp(?:[ -]?\d)?|dd\+(?:\d)?|dts|truehd|aac|mp3|10[ -]?bit|hdr(?:10)?|dolby[ -]?vision|open[ -]?matte)\b",
         ).unwrap()
     });
     &NOISE
@@ -694,6 +694,9 @@ mod tests {
                 Some(1969),
             ),
             ("2012 (2009) 1080p", "2012", Some(2009)),
+            ("Serendipity 2001 BD Rip", "Serendipity", Some(2001)),
+            ("Serendipity.2001.BD.Rip", "Serendipity", Some(2001)),
+            ("Serendipity 2001 BD-Rip", "Serendipity", Some(2001)),
             (
                 "Chronicles of Narnia Prince Caspian 2008 Open Matte",
                 "Chronicles of Narnia Prince Caspian",
