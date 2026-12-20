@@ -2,12 +2,14 @@ use crate::auth::{self, create_token, hash_password, verify_password};
 use crate::config::Config;
 use crate::database::Database;
 use crate::metadata::extract_metadata;
+use crate::metrics::SEGMENT_METRICS;
 use crate::models::ContinueWatchingItem;
 use crate::models::{Library, MediaFile, MediaItem, MediaType, PlaybackState};
 use crate::scanner::scan_directory;
 use crate::segments::{self, ClientCaps, SegmentMap, StreamProfile};
 use crate::tmdb::TmdbClient;
 use crate::transcoder::{AudioTranscoder, HlsManager};
+use anyhow::Context;
 use axum::{
     Router,
     body::Body,
@@ -23,6 +25,8 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::RwLock;
@@ -47,6 +51,181 @@ pub struct AppState {
     pub pairing: crate::pairing::PairingManager,
     /// Клиент TMDB; None, если не задан TMDB_API_KEY
     pub tmdb: Option<Arc<TmdbClient>>,
+    /// Реестр single-flight guard'ов построения карт сегментов (задачи 1, 2)
+    pub segment_flights: Arc<SegmentFlightRegistry>,
+    /// Флаги prewarm (задачи 1, 4): занятость прогона и отложенный повтор.
+    /// `Arc`, а не голый `AtomicBool`: `AppState` — `Clone`, голый атомик не клонируется (E0599).
+    pub prewarm_running: Arc<AtomicBool>,
+    pub prewarm_pending: Arc<AtomicBool>,
+}
+
+/// Реестр per-key guard'ов построения карт сегментов (задача 1). Ключ — `(file_id,
+/// profile.key())`. Записи не удаляются: размер ограничен библиотекой.
+///
+/// Registry-lock никогда не держится через await: критическая секция — только lookup/вставка
+/// в хеш-таблицы, per-key guard блокируется уже вне registry-lock.
+#[derive(Default)]
+pub struct SegmentFlightRegistry {
+    inner: tokio::sync::Mutex<SegmentFlightRegistryInner>,
+}
+
+#[derive(Default)]
+struct SegmentFlightRegistryInner {
+    flights: HashMap<(u64, &'static str), Arc<tokio::sync::Mutex<()>>>,
+    /// Per-file счётчик повторных sweep'ей (задача 6, метрика (3)).
+    sweep_counts: HashMap<(u64, &'static str), usize>,
+}
+
+impl SegmentFlightRegistry {
+    /// Получить или создать per-key guard. Registry-lock отпущен до возврата.
+    async fn guard_for(&self, key: (u64, &'static str)) -> Arc<tokio::sync::Mutex<()>> {
+        let mut inner = self.inner.lock().await;
+        inner.flights.entry(key).or_default().clone()
+    }
+
+    /// Увеличить per-file счётчик sweep'ей. Возвращает `true`, если это повтор
+    /// (предыдущее значение уже ≥ 1) — для метрики (3).
+    async fn note_sweep(&self, key: (u64, &'static str)) -> bool {
+        let mut inner = self.inner.lock().await;
+        let count = inner.sweep_counts.entry(key).or_insert(0);
+        *count += 1;
+        *count > 1
+    }
+}
+
+/// RAII-гард флага занятости prewarm (задача 4): освобождает флаг при return **и** panic.
+/// Без него паника внутри цикла оставила бы `prewarm_running == true` навсегда —
+/// prewarm мёртв до рестарта. Хук — detached spawn, явный `store(false)` при панике
+/// не выполнился бы.
+struct PrewarmGuard(Arc<AtomicBool>);
+
+impl Drop for PrewarmGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Тест-шов single-flight регрессионных тестов (задача 5). Гейты per-маркер: burst-тест
+/// (`egm_burst_`) и C+-тест (`egm_cancel_`) не конфликтами при параллельном `cargo test`.
+///
+/// Механика — `tokio::sync::watch`: `wait_for` сначала проверяет текущее значение, поэтому
+/// потерянок «тест открыл гейт раньше, чем builder встал на ожидание» не бывает (в отличие
+/// от наивного `Notify` + флаг).
+#[cfg(test)]
+pub(crate) mod test_gates {
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use tokio::sync::watch;
+
+    pub(crate) const BURST_MARKER: &str = "egm_burst_";
+    pub(crate) const CANCEL_MARKER: &str = "egm_cancel_";
+
+    struct Gates {
+        /// Гейт 1 (C+-тест): builder сигналит при входе в copy-ветку до запуска ffprobe.
+        started_tx: watch::Sender<bool>,
+        started_rx: watch::Receiver<bool>,
+        /// Гейт 2 (C+- и burst-тесты): builder ждёт разрешения ПЕРЕД сохранением карты.
+        finish_tx: watch::Sender<bool>,
+        finish_rx: watch::Receiver<bool>,
+        /// Per-request барьер (burst-тест): сколько запросов прошли первоначальную
+        /// проверку кэша с промахом. Счётчик репортится в watch, тест ждёт
+        /// `wait_for(|&v| v >= N)` — детерминированно, без sleep-эвристик.
+        entered: AtomicUsize,
+        entered_tx: watch::Sender<usize>,
+        entered_rx: watch::Receiver<usize>,
+    }
+
+    fn registry() -> &'static Mutex<HashMap<&'static str, Arc<Gates>>> {
+        static REGISTRY: OnceLock<Mutex<HashMap<&'static str, Arc<Gates>>>> = OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn gates(marker: &'static str) -> Arc<Gates> {
+        let mut reg = registry().lock().unwrap();
+        reg.entry(marker)
+            .or_insert_with(|| {
+                let (started_tx, started_rx) = watch::channel(false);
+                let (finish_tx, finish_rx) = watch::channel(false);
+                let (entered_tx, entered_rx) = watch::channel(0usize);
+                Arc::new(Gates {
+                    started_tx,
+                    started_rx,
+                    finish_tx,
+                    finish_rx,
+                    entered: AtomicUsize::new(0),
+                    entered_tx,
+                    entered_rx,
+                })
+            })
+            .clone()
+    }
+
+    fn marker_for(file_path: &Path) -> Option<&'static str> {
+        let name = file_path.to_string_lossy();
+        if name.contains(BURST_MARKER) {
+            Some(BURST_MARKER)
+        } else if name.contains(CANCEL_MARKER) {
+            Some(CANCEL_MARKER)
+        } else {
+            None
+        }
+    }
+
+    /// Builder: вход в copy-ветку до запуска ffprobe (гейт 1).
+    pub(crate) fn builder_started(file_path: &Path) {
+        if let Some(m) = marker_for(file_path) {
+            let _ = gates(m).started_tx.send(true);
+        }
+    }
+
+    /// Builder: ожидание разрешения перед сохранением (гейт 2).
+    pub(crate) async fn await_finish_permission(file_path: &Path) {
+        if let Some(m) = marker_for(file_path) {
+            let g = gates(m);
+            let mut rx = g.finish_rx.clone();
+            let _ = rx.wait_for(|v| *v).await;
+        }
+    }
+
+    /// Тест: запрос репортит прохождение первоначальной проверки кэша с промахом.
+    pub(crate) fn note_initial_miss(file_path: &Path) {
+        if let Some(m) = marker_for(file_path) {
+            let g = gates(m);
+            let n = g.entered.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = g.entered_tx.send(n);
+        }
+    }
+
+    // --- Тест-сторона ---
+
+    /// Гейт 1: ждать сигнала «builder вошёл в copy-ветку».
+    pub(crate) async fn wait_started(marker: &'static str) {
+        let g = gates(marker);
+        let mut rx = g.started_rx.clone();
+        let _ = rx.wait_for(|v| *v).await;
+    }
+
+    /// Барьер: ждать, пока хотя бы N запросов пройдут первоначальную проверку с промахом.
+    pub(crate) async fn wait_entered(marker: &'static str, n: usize) {
+        let g = gates(marker);
+        let mut rx = g.entered_rx.clone();
+        let _ = rx.wait_for(|&v| v >= n).await;
+    }
+
+    /// Гейт 2: разрешить builder'а завершиться (сохранить карту).
+    pub(crate) fn open_finish(marker: &'static str) {
+        let _ = gates(marker).finish_tx.send(true);
+    }
+
+    pub(crate) fn reset(marker: &'static str) {
+        let g = gates(marker);
+        let _ = g.started_tx.send(false);
+        let _ = g.finish_tx.send(false);
+        g.entered.store(0, Ordering::SeqCst);
+        let _ = g.entered_tx.send(0);
+    }
 }
 
 /// Состояние фонового скана медиатеки
@@ -790,10 +969,10 @@ async fn perform_scan(state: &AppState, job_id: Option<Uuid>) -> Result<u64, Str
                 Ok(_) => total_count += 1,
                 Err(e) => tracing::warn!("Не удалось сохранить фильм {:?}: {}", movie.file_path, e),
             }
-            if let Some(job_id) = job_id {
-                if let Some(status) = state.scan_jobs.write().await.get_mut(&job_id) {
-                    status.scanned += 1;
-                }
+            if let Some(job_id) = job_id
+                && let Some(status) = state.scan_jobs.write().await.get_mut(&job_id)
+            {
+                status.scanned += 1;
             }
         }
 
@@ -862,10 +1041,10 @@ async fn perform_scan(state: &AppState, job_id: Option<Uuid>) -> Result<u64, Str
                         tracing::warn!("Не удалось сохранить эпизод {:?}: {}", episode.file_path, e)
                     }
                 }
-                if let Some(job_id) = job_id {
-                    if let Some(status) = state.scan_jobs.write().await.get_mut(&job_id) {
-                        status.scanned += 1;
-                    }
+                if let Some(job_id) = job_id
+                    && let Some(status) = state.scan_jobs.write().await.get_mut(&job_id)
+                {
+                    status.scanned += 1;
                 }
             }
         }
@@ -904,6 +1083,10 @@ async fn perform_scan(state: &AppState, job_id: Option<Uuid>) -> Result<u64, Str
         });
     }
 
+    // Второй хук prewarm (задача 4): после каждого скана прогреваем карты новых файлов.
+    // Инлайн в цикл скана НЕ делать — 67 с на файл заблокируют завершение скана.
+    spawn_prewarm_hook(state);
+
     Ok(total_count)
 }
 
@@ -911,6 +1094,9 @@ async fn perform_scan(state: &AppState, job_id: Option<Uuid>) -> Result<u64, Str
 pub async fn enrich_pending_metadata(state: &AppState) {
     backfill_field_order(state).await;
     backfill_audio_tracks(state).await;
+    // Prewarm между backfill_audio_tracks и enrich_tmdb (сеть): сетевые запросы TMDB не
+    // должны задерживать прогрев карт сегментов, а prewarm не должен ждать TMDB (задача 4).
+    spawn_prewarm_hook(state);
     enrich_tmdb(state).await;
 }
 
@@ -963,6 +1149,211 @@ async fn backfill_audio_tracks(state: &AppState) -> u64 {
         tracing::info!("audio_tracks: прочитаны у {} файлов", filled);
     }
     filled
+}
+
+/// Таймаут ожидания per-key guard'а в prewarm (задача 4): `FFPROBE_TIMEOUT` + маржа 30 с.
+/// **Best-effort ограничение, не жёсткая гарантия:** лимит 300 с покрывает только исполнение
+/// ffprobe, тогда как время хелпера дополнительно включает ожидание mutex очереди, cache-check
+/// и запись БД. Обоснование размера: при таймауте 60 с и нормальной длительности скана 67 с
+/// каждый нормальный файл получал бы пропуск по таймауту → фоновые задачи накапливались бы на
+/// ключах, а последовательный prewarm фактически становился параллельным.
+fn prewarm_guard_wait() -> Duration {
+    crate::ffmpeg::FFPROBE_TIMEOUT + Duration::from_secs(30)
+}
+
+/// Хук prewarm (задача 4): вызывается при старте сервера и после каждого скана (двойной хук).
+/// Координация: CAS флага занятости; при занятом флаге — ставится `pending`-бит и выходим
+/// (крутящийся цикл сделает re-poll). Освобождение флага — RAII-гард [`PrewarmGuard`]:
+/// при панике внутри цикла явный `store(false)` не выполнился бы → флаг `true` навсегда.
+fn spawn_prewarm_hook(state: &AppState) {
+    if state
+        .prewarm_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        state.prewarm_pending.store(true, Ordering::SeqCst);
+        return;
+    }
+
+    let run_state = state.clone();
+    let running = state.prewarm_running.clone();
+    tokio::spawn(async move {
+        let _guard = PrewarmGuard(running);
+        prewarm_loop(&run_state).await;
+    });
+}
+
+/// Цикл prewarm: прогон очереди; если за время прогона хук выставил `pending`-бит —
+/// повторяем poll (swap до выхода; висящий pending гасится первым swap'ом следующего прогона).
+async fn prewarm_loop(state: &AppState) {
+    loop {
+        prewarm_once(state).await;
+        if state.prewarm_pending.swap(false, Ordering::SeqCst) {
+            continue;
+        }
+        break;
+    }
+}
+
+/// Один прогон очереди prewarm: батчами по 20, ffprobe последовательно (задача 4).
+///
+/// Правило останова: ошибка записи БД (внутри хелпера задачи 2) → **ранний выход всего прогона**
+/// (log + return) — якорь: «запись осталась NULL — следующий батч выберет её снова и уйдёт в
+/// петлю». Per-batch «batch без прогресса → break» — safety net (при раннем выходе недостижим —
+/// защитно). Голодания головы очереди нет: ffprobe-отказы самоустраняются — хелпер при любом
+/// отказе copy-построения делает fallback → grid-строка → файл выпадает из выборки через
+/// `NOT EXISTS` любой строки после одной попытки.
+async fn prewarm_once(state: &AppState) {
+    prewarm_once_with_wait(state, prewarm_guard_wait()).await;
+}
+
+/// Прогон очереди с явным лимитом ожидания guard'а и построения. Лимит — параметр, а не
+/// глобальный override: тесты параллельны в одном процессе, и общий static подменил бы
+/// лимит у всех одновременно выполняющихся тестов (та же проблема изоляции, что и в ffmpeg.rs —
+/// там решена явными параметрами [`crate::ffmpeg::probe_packets`]).
+async fn prewarm_once_with_wait(state: &AppState, wait: Duration) {
+    const BATCH: i64 = 20;
+    let mut warmed = 0u64;
+
+    loop {
+        let candidates = match state.db.get_prewarm_candidates(BATCH).await {
+            Ok(c) if c.is_empty() => break,
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("Не удалось получить очередь prewarm: {}", e);
+                break;
+            }
+        };
+
+        let mut progressed = false;
+        for candidate in candidates {
+            // Профиль — только из колонок БД и только для дефолтной дорожки (дорожка 0).
+            let track0_codec = candidate
+                .audio_tracks
+                .iter()
+                .find(|t| t.index == 0)
+                .and_then(|t| t.codec.clone())
+                .or_else(|| candidate.audio_codec.clone());
+            let profile = profile_for_media(
+                &candidate.video_codec,
+                &candidate.pix_fmt,
+                &candidate.field_order,
+                &track0_codec,
+            );
+
+            // Per-file cache-check через валидированный cached_segment_map — строить только
+            // отсутствующие (defensive-мера: NOT EXISTS гарантирует отсутствие любой строки).
+            match cached_segment_map(state, candidate.id, profile).await {
+                Ok(Some(_)) => {
+                    progressed = true;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    // Ошибка чтения кэша — не ошибка записи: файл пропускаем, прогон не рвём.
+                    tracing::warn!(
+                        "Не удалось проверить кэш prewarm для файла {}: ошибка БД",
+                        candidate.id
+                    );
+                    continue;
+                }
+            }
+
+            // Ожидание guard'а с таймаутом (best-effort, см. prewarm_guard_wait). По таймауту:
+            // log + пропуск файла, продолжение очереди; карта файла сохранится bg-задачей позже —
+            // до этого файл остаётся в выборке NOT EXISTS (самоисцеление в пределах прогона).
+            let flight = state
+                .segment_flights
+                .guard_for((candidate.id, profile.key()))
+                .await;
+            let guard = match tokio::time::timeout(wait, flight.lock_owned()).await {
+                Ok(guard) => guard,
+                Err(_) => {
+                    tracing::warn!(
+                        "Prewarm пропускает файл {} по таймауту ожидания guard'а ({} с)",
+                        candidate.id,
+                        wait.as_secs()
+                    );
+                    continue;
+                }
+            };
+
+            // Повторная проверка кэша под guard'ом: задачу-владельца guard'а мог кто-то
+            // обогнать и сохранить карту.
+            if cached_segment_map(state, candidate.id, profile)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                progressed = true;
+                continue;
+            }
+
+            let Some(duration) = candidate.duration else {
+                // Недостижимо: SQL очереди отсекает duration > 0. Защитно.
+                continue;
+            };
+
+            // Метрика (2a): время ожидания в очереди — created_at → старт построения.
+            if let Ok(wait) = (chrono::Utc::now() - candidate.created_at).to_std() {
+                SEGMENT_METRICS.note_queue_wait(wait);
+            }
+
+            // Построение с таймаутом на всю операцию (ожидание guard'а уже прошло; лимит
+            // покрывает ffprobe внутри хелпера — задача 7 убивает процесс на 300 с).
+            let file_path = candidate.file_path.clone();
+            let build = tokio::time::timeout(wait, async {
+                let mut profile = profile;
+                let _guard = guard;
+                build_and_save_segment_map(
+                    state,
+                    candidate.id,
+                    &file_path,
+                    duration as f64,
+                    &mut profile,
+                )
+                .await
+            })
+            .await;
+
+            match build {
+                Ok(Ok(_)) => {
+                    progressed = true;
+                    warmed += 1;
+                }
+                Ok(Err(e)) => {
+                    // Ошибка записи БД — ранний выход всего прогона (якорь выше). Ошибка
+                    // построения grid-карты без ffprobe невозможна; сюда же попадает ошибка
+                    // чтения кэша внутри хелпера.
+                    tracing::error!("Prewarm: прерван на файле {}: {}", candidate.id, e);
+                    if warmed > 0 {
+                        tracing::info!("prewarm: прогрето {} файлов до прерывания", warmed);
+                    }
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "Prewarm пропускает файл {} по таймауту построения ({} с)",
+                        candidate.id,
+                        wait.as_secs()
+                    );
+                    // guard освобождён (владение перешло в timeout-будущее, которое дропнуто);
+                    // файл остаётся в очереди — самоисцеление.
+                }
+            }
+        }
+
+        // Safety net: батч без завершений (все пропущены/таймауты) — прогон остановлен,
+        // чтобы не крутить патологический батч в петлю. При раннем выходе выше недостижим.
+        if !progressed {
+            break;
+        }
+    }
+
+    if warmed > 0 {
+        tracing::info!("prewarm: прогрето {} файлов", warmed);
+    }
 }
 
 /// Дозаполняет `field_order` у файлов, попавших в БД до появления этого признака.
@@ -1554,9 +1945,9 @@ async fn stream_handler(
         );
     }
 
-    Ok(response
+    response
         .body(Body::from_stream(stream))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 /// Параметры запроса для стрима (токен через query)
@@ -1664,9 +2055,9 @@ async fn stream_transcoded_handler(
         .header(header::PRAGMA, "no-cache")
         .header(header::EXPIRES, "0");
 
-    Ok(response
+    response
         .body(Body::from_stream(transcoder))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 /// Белый список аудиокодеков, которые можно класть в fMP4 без перекодирования.
@@ -1826,13 +2217,136 @@ async fn transcode_video_for(state: &AppState, media_file: &MediaFile, caps: Cli
     }
 }
 
+/// Профиль из атрибутов файла без клиентских capabilities — legacy-решение
+/// (`needs_video_transcoding` + кодек дефолтной дорожки). Используется prewarm'ом: профиль
+/// вычисляется только из колонок БД (задача 4). HEVC под дефолтным (без HEVC-caps) профилем
+/// даёт `transcode_video = true` → grid-карта, дешёвая, без ffprobe.
+fn profile_for_media(
+    video_codec: &Option<String>,
+    pix_fmt: &Option<String>,
+    field_order: &Option<String>,
+    audio_codec_track0: &Option<String>,
+) -> StreamProfile {
+    StreamProfile {
+        transcode_video: needs_video_transcoding(video_codec, pix_fmt, field_order),
+        transcode_audio: needs_audio_transcoding(audio_codec_track0),
+        deinterlace: is_interlaced(field_order),
+        audio_index: 0,
+        max_height: 0,
+    }
+}
+
+/// Ядро «построить + сохранить» с fallback copy→transcode (задачи 2, 4): общий хелпер
+/// single-flight-построения и prewarm-цикла. Мутирует `profile` при fallback (переключает
+/// файл на перекодирование видео) и возвращает итоговый профиль вместе с картой.
+///
+/// Вызывается из spawned-задачи, владеющей per-key guard'ом: карта сохраняется, даже если
+/// ни один клиент не дождался (инвариант C+). Ошибка записи БД — отдельная категория:
+/// prewarm-цикл по ней делает ранний выход всего прогона (иначе следующий батч выберет
+/// файл снова и уйдёт в петлю).
+async fn build_and_save_segment_map(
+    state: &AppState,
+    file_id: u64,
+    file_path: &std::path::Path,
+    duration: f64,
+    profile: &mut StreamProfile,
+) -> anyhow::Result<(StreamProfile, SegmentMap)> {
+    let started = std::time::Instant::now();
+
+    // Метрика (3): process-wide счётчик sweep'ей (copy-ветка) + per-file счётчик в реестре
+    // flights; повтор — когда per-file счётчик уже был ≥ 1.
+    if !profile.transcode_video {
+        let repeat = state
+            .segment_flights
+            .note_sweep((file_id, profile.key()))
+            .await;
+        SEGMENT_METRICS.note_sweep(repeat);
+    }
+
+    #[cfg(test)]
+    test_gates::builder_started(file_path);
+
+    let map = match segments::build_segment_map(file_path, duration, *profile).await {
+        Ok(map) => map,
+        // Карту для `-c:v copy` построить не вышло (нет индекса keyframes / убит по
+        // таймауту) — переключаем файл на перекодирование видео: там границы сегментов
+        // задаём мы, а не источник. Grid без ffprobe упасть не может.
+        Err(e) if !profile.transcode_video => {
+            tracing::warn!(
+                "Карта сегментов для файла {} в copy-профиле недоступна ({}) — перекодируем видео",
+                file_id,
+                e
+            );
+            SEGMENT_METRICS.note_fallback_build();
+            profile.transcode_video = true;
+            if let Some(map) = cached_segment_map_state(state, file_id, *profile).await? {
+                SEGMENT_METRICS.note_build_time(started.elapsed());
+                return Ok((*profile, map));
+            }
+            segments::build_segment_map(file_path, duration, *profile).await?
+        }
+        Err(e) => return Err(e),
+    };
+
+    // Гейт 2 C+/burst-теста: builder ждёт разрешения ПЕРЕД сохранением (задача 5).
+    #[cfg(test)]
+    test_gates::await_finish_permission(file_path).await;
+
+    state
+        .db
+        .save_segment_map(file_id, profile.key(), &map.to_json())
+        .await
+        .context("Не удалось сохранить карту сегментов")?;
+
+    // Метрика (2b): длительность построения — старт → save.
+    SEGMENT_METRICS.note_build_time(started.elapsed());
+
+    Ok((*profile, map))
+}
+
+/// Обёртка `cached_segment_map` для хелпера (тот же валидированный cache-check, что и в
+/// запросе): ошибка БД — фатальна для построения.
+async fn cached_segment_map_state(
+    state: &AppState,
+    file_id: u64,
+    profile: StreamProfile,
+) -> anyhow::Result<Option<SegmentMap>> {
+    cached_segment_map(state, file_id, profile)
+        .await
+        .map_err(|_| anyhow::anyhow!("ошибка чтения кэша карт сегментов"))
+}
+
+/// Источник вызова [`segment_map_for`]: разделение метрик (1) — cache hit плейлиста
+/// не должен учитываться сегментными запросами (см. [`SEGMENT_METRICS`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SegmentMapSource {
+    Playlist,
+    Segment,
+}
+
 /// Резолвит файл, выводит профиль потока и достаёт карту сегментов — из кэша БД,
 /// а при промахе строит через ffprobe и кэширует.
+///
+/// Single-flight C+ (задача 2): при промахе per-key guard захватывается **в future запроса**,
+/// затем повторная проверка кэша под guard'ом, и только при промахе spawn'ится задача-builder,
+/// владеющая guard'ом; запрос только `await`-ит JoinHandle. Почему lock до spawn, а не spawn
+/// до lock: при spawn'е до захвата guard'а каждый waiter-запрос оставлял бы после себя
+/// spawned-задачу, ожидающую mutex, а дроп JoinHandle задачу не отменяет — отключившиеся
+/// клиенты утекали бы задачи, которые потом последовательно прогоняют полный sweep (особенно
+/// больно для fallback-файлов: waiter'ы сериализуются по N×T_fail). При lock в future запроса
+/// обрыв клиента дропает `await` на lock'е — утечки нет; обрыв переживает только активный
+/// builder, владеющий guard'ом. Серверного таймаута на `await` нет: обрыв клиента дропает
+/// `await` сам — в этом смысл C+.
+///
+/// Что C+ НЕ чинит: первый клиент на холодном файле всё равно ждёт полный скан (> 60 с →
+/// его плейлист таймаутит — это чинит prewarm); fallback-файлы (каждый on-demand copy-запрос
+/// гонит упавший sweep до fallback-кэша — остаточный риск (принято осознанно).
 async fn segment_map_for(
     state: &AppState,
     id: &str,
     audio: Option<u32>,
     caps: ClientCaps,
+    source: SegmentMapSource,
 ) -> Result<(MediaFile, StreamProfile, SegmentMap), StatusCode> {
     let media_file = state
         .db
@@ -1850,7 +2364,21 @@ async fn segment_map_for(
         max_height: caps.max_height,
     };
 
-    if let Some(map) = cached_segment_map(state, media_file.id, profile).await? {
+    // Метрика (1): только Плейлист-запросы и только ПЕРВИЧНАЯ проверка. Сегментные запросы
+    // не учитываются (иначе один холодный плейлист + N успешных сегментных запросов дали бы
+    // ~100% cache hit при реальном показателе плейлистов 0%). Повторная проверка после
+    // захвата guard'а — dedup-hit, а не пользовательский cache hit (искажает долю).
+    let cached = cached_segment_map(state, media_file.id, profile).await?;
+    if source == SegmentMapSource::Playlist {
+        SEGMENT_METRICS.note_playlist_cache(cached.is_some());
+    }
+    #[cfg(test)]
+    if cached.is_none() {
+        // Барьер burst-теста (задача 5): запрос репортит прохождение первоначальной
+        // проверки с промахом.
+        test_gates::note_initial_miss(&media_file.file_path);
+    }
+    if let Some(map) = cached {
         return Ok((media_file, profile, map));
     }
 
@@ -1862,41 +2390,52 @@ async fn segment_map_for(
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     };
 
-    let map =
-        match segments::build_segment_map(&media_file.file_path, duration as f64, profile).await {
-            Ok(map) => map,
-            // Карту для `-c:v copy` построить не вышло (нет индекса keyframes) — переключаем файл
-            // на перекодирование видео: там границы сегментов задаём мы, а не источник.
-            Err(e) if !profile.transcode_video => {
-                tracing::warn!(
-                    "Карта сегментов для {} в copy-профиле недоступна ({}) — перекодируем видео",
-                    id,
-                    e
-                );
-                profile.transcode_video = true;
-                if let Some(map) = cached_segment_map(state, media_file.id, profile).await? {
-                    return Ok((media_file, profile, map));
-                }
-                segments::build_segment_map(&media_file.file_path, duration as f64, profile)
-                    .await
-                    .map_err(|e| {
-                        tracing::error!("Не удалось построить карту сегментов для {}: {}", id, e);
-                        StatusCode::INTERNAL_SERVER_ERROR
-                    })?
-            }
-            Err(e) => {
-                tracing::error!("Не удалось построить карту сегментов для {}: {}", id, e);
-                return Err(StatusCode::INTERNAL_SERVER_ERROR);
-            }
-        };
+    // Lock до spawn (задача 2): registry-lock отпущен до блокировки per-key guard'а.
+    let flight = state
+        .segment_flights
+        .guard_for((media_file.id, profile.key()))
+        .await;
+    let guard = flight.lock_owned().await;
 
-    state
-        .db
-        .save_segment_map(media_file.id, profile.key(), &map.to_json())
+    // Повторная проверка кэша под guard'ом: предыдущий владелец мог сохранить карту.
+    if let Some(map) = cached_segment_map(state, media_file.id, profile).await? {
+        return Ok((media_file, profile, map));
+    }
+
+    // Builder-задача владеет guard'ом и переживает обрыв запроса; запрос только ждёт результата.
+    let builder_state = state.clone();
+    let file_path = media_file.file_path.clone();
+    let file_id = media_file.id;
+    let handle = tokio::spawn(async move {
+        let _guard = guard;
+        build_and_save_segment_map(
+            &builder_state,
+            file_id,
+            &file_path,
+            duration as f64,
+            &mut profile,
+        )
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    });
 
-    Ok((media_file, profile, map))
+    match handle.await {
+        // Итоговый профиль берём из результата задачи: fallback мог переключить файл на
+        // перекодирование видео, и карта обязана соответствовать именно ему.
+        Ok(Ok((profile, map))) => Ok((media_file, profile, map)),
+        // Паника builder'а: guard освобождается через Drop, кэш пуст → следующий запрос перестроит.
+        Ok(Err(e)) => {
+            tracing::error!("Не удалось построить карту сегментов для {}: {}", id, e);
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+        Err(e) => {
+            tracing::error!(
+                "Задача построения карты сегментов для {} прервана: {}",
+                id,
+                e
+            );
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
 }
 
 /// Отдаёт VOD-плейлист на весь файл. Рендерится из карты сегментов, ничего не ждёт —
@@ -1906,9 +2445,20 @@ async fn hls_playlist_handler(
     Path(id): Path<String>,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Response, StatusCode> {
+    // Метрика (2c): пользовательская латентность плейлиста — запрос → ответ.
+    let started = std::time::Instant::now();
     let requested_audio = params.get("audio").and_then(|a| a.parse::<u32>().ok());
     let caps = ClientCaps::from_query(&params);
-    let (_media_file, profile, map) = segment_map_for(&state, &id, requested_audio, caps).await?;
+    let result = segment_map_for(
+        &state,
+        &id,
+        requested_audio,
+        caps,
+        SegmentMapSource::Playlist,
+    )
+    .await;
+    SEGMENT_METRICS.note_playlist_latency(started.elapsed());
+    let (_media_file, profile, map) = result?;
 
     tracing::info!(
         "HLS плейлист: media={id} профиль={} клиент={} сегментов={}",
@@ -1922,12 +2472,12 @@ async fn hls_playlist_handler(
         playlist = with_token(&playlist, token);
     }
 
-    Ok(Response::builder()
+    Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
         .header(header::CACHE_CONTROL, "no-cache")
         .body(Body::from(playlist))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 /// Относительные URI сегментов не наследуют query плейлиста, а нативный HLS-плеер
@@ -1976,7 +2526,14 @@ async fn hls_segment_handler(
 ) -> Result<Response, StatusCode> {
     let requested_audio = params.get("a").and_then(|a| a.parse::<u32>().ok());
     let caps = ClientCaps::from_query(&params);
-    let (media_file, profile, map) = segment_map_for(&state, &id, requested_audio, caps).await?;
+    let (media_file, profile, map) = segment_map_for(
+        &state,
+        &id,
+        requested_audio,
+        caps,
+        SegmentMapSource::Segment,
+    )
+    .await?;
 
     // Плейлист помечен профилем, при котором он был отрендерен. Расхождение означает, что
     // у плеера на руках устаревший VOD-манифест (он их не перезапрашивает) — отвечаем 404,
@@ -2051,13 +2608,13 @@ async fn hls_segment_handler(
         (bytes, content_type)
     };
 
-    Ok(Response::builder()
+    Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         // Содержимое сегмента детерминировано его номером — кэшировать можно навсегда.
         .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
         .body(Body::from(bytes))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 /// Конвертирует байтовую позицию Range в секунды для seek транскодера.
@@ -2129,7 +2686,7 @@ fn parse_range(range_str: &str, file_size: u64) -> ByteRange {
 }
 
 /// Определяет MIME тип по расширению файла
-fn get_mime_type(path: &PathBuf) -> &'static str {
+fn get_mime_type(path: &std::path::Path) -> &'static str {
     match path.extension().and_then(|e| e.to_str()) {
         Some("mp4") => "video/mp4",
         Some("mkv") => "video/x-matroska",
@@ -2886,6 +3443,9 @@ mod tests {
             scan_jobs: Arc::new(RwLock::new(HashMap::new())),
             pairing: crate::pairing::PairingManager::new(),
             tmdb: None,
+            segment_flights: Arc::new(SegmentFlightRegistry::default()),
+            prewarm_running: Arc::new(AtomicBool::new(false)),
+            prewarm_pending: Arc::new(AtomicBool::new(false)),
         };
         (state, movie_id)
     }
@@ -3867,5 +4427,466 @@ mod tests {
         assert!(out.contains("#EXT-X-MAP:URI=\"init.mp4?token=a.b-c%0A%23evil&p=x&a=0\""));
         assert!(out.contains("\nsegment00000.m4s?p=x&a=0&token=a.b-c%0A%23evil\n"));
         assert_eq!(out.lines().count(), playlist.lines().count());
+    }
+
+    // --- EGM Lite: single-flight построения карт и prewarm (задача 5) ---
+
+    /// Задача 1: per-key guard'ы реестра. Один ключ → один guard (серIALIZация waiter'ов);
+    /// другой файл или другой профиль → разные guard'ы (параллелизм). Счётчик sweep'ей:
+    /// `note_sweep` возвращает `true` только на повторе того же ключа.
+    #[tokio::test]
+    async fn segment_flight_registry_guards_are_per_key() {
+        let registry = SegmentFlightRegistry::default();
+
+        let a = registry.guard_for((1, "copy")).await;
+        let b = registry.guard_for((1, "copy")).await;
+        assert!(Arc::ptr_eq(&a, &b), "один ключ — один guard");
+
+        let other_file = registry.guard_for((2, "copy")).await;
+        let other_profile = registry.guard_for((1, "v")).await;
+        assert!(!Arc::ptr_eq(&a, &other_file), "другой файл — другой guard");
+        assert!(
+            !Arc::ptr_eq(&a, &other_profile),
+            "другой профиль — другой guard"
+        );
+
+        // Занятый guard блокирует повторный захват того же ключа; другой ключ свободен.
+        let held = a.lock().await;
+        assert!(
+            a.try_lock().is_err(),
+            "занятый guard должен блокировать повторный захват"
+        );
+        assert!(
+            other_profile.try_lock().is_ok(),
+            "другой ключ не должен блокироваться"
+        );
+        drop(held);
+        assert!(
+            a.try_lock().is_ok(),
+            "после освобождения guard захватывается"
+        );
+
+        // Счётчик повторных sweep'ей: true только на повторе того же ключа.
+        assert!(
+            !registry.note_sweep((7, "copy")).await,
+            "первый sweep — не повтор"
+        );
+        assert!(registry.note_sweep((7, "copy")).await, "повтор — true");
+        assert!(
+            !registry.note_sweep((8, "copy")).await,
+            "другой файл — не повтор"
+        );
+    }
+
+    /// Задача 5 (burst): N конкурентных запросов плейлиста одного холодного файла →
+    /// ffprobe-sweep ровно один раз, все запросы получают идентичный плейлист.
+    /// Гейты: тест ждёт, пока все N запросов пройдут первоначальную проверку кэша
+    /// с промахом (детерминированный барьер), и только потом разрешает builder'у сохраниться.
+    #[tokio::test]
+    async fn concurrent_playlist_requests_build_map_once() {
+        if !ffmpeg_available() {
+            eprintln!("SKIP: ffmpeg/ffprobe недоступны");
+            return;
+        }
+        test_gates::reset(test_gates::BURST_MARKER);
+        segments::ffprobe_scans::reset();
+
+        let tmp = tempfile::tempdir().unwrap();
+        // Явные keyframes (0 и 4 с): copy-построение обязано успеть — дефолтный GOP x264
+        // (250 кадров) на 8-секундном файле дал бы один keyframe и fallback на "v".
+        let file =
+            make_fixture_with_keyframes(tmp.path(), "egm_burst_movie_aac.mp4", "aac", 8, "0,4");
+        let (state, id) = state_with_movie(&file, "aac").await;
+
+        const N: usize = 3;
+        let uri = format!("/api/media/{id}/hls/playlist.m3u8");
+        let mut handles = Vec::new();
+        for _ in 0..N {
+            let s = state.clone();
+            let uri = uri.clone();
+            handles.push(tokio::spawn(async move { get(&s, &uri, None).await }));
+        }
+
+        // Барьер: все N запросов прошли первоначальную проверку с промахом. К этому моменту
+        // builder-задача уже запущена владельцем guard'а и висит на гейте 2 (до сохранения).
+        test_gates::wait_entered(test_gates::BURST_MARKER, N).await;
+        test_gates::open_finish(test_gates::BURST_MARKER);
+
+        let mut bodies = Vec::new();
+        for h in handles {
+            let (status, _, body) = h.await.unwrap();
+            assert_eq!(status, StatusCode::OK);
+            bodies.push(body);
+        }
+        for w in bodies.windows(2) {
+            assert_eq!(
+                w[0], w[1],
+                "все запросы должны получить идентичный плейлист"
+            );
+        }
+
+        // Sweep ровно один: waiter'ы получили dedup-hit под guard'ом, повторного ffprobe нет.
+        assert_eq!(
+            segments::ffprobe_scans::burst(),
+            1,
+            "ffprobe-sweep должен выполниться ровно один раз"
+        );
+    }
+
+    /// Задача 5 (C+): обрыв запроса-владельца НЕ отменяет builder-задачу — карта сохраняется,
+    /// следующий клиент получает cache-hit без нового sweep'а.
+    #[tokio::test]
+    async fn aborted_request_still_persists_map_for_next_client() {
+        if !ffmpeg_available() {
+            eprintln!("SKIP: ffmpeg/ffprobe недоступны");
+            return;
+        }
+        test_gates::reset(test_gates::CANCEL_MARKER);
+        segments::ffprobe_scans::reset();
+
+        let tmp = tempfile::tempdir().unwrap();
+        // Явные keyframes (0 и 4 с) — copy-построение успешено, карта сохраняется под "copy".
+        let file =
+            make_fixture_with_keyframes(tmp.path(), "egm_cancel_movie_aac.mp4", "aac", 8, "0,4");
+        let (state, id) = state_with_movie(&file, "aac").await;
+        let file_id = state.db.resolve_media_file(&id).await.unwrap().unwrap().id;
+
+        // R1: запрос-владелец, который «отключится» в середине скана.
+        let uri = format!("/api/media/{id}/hls/playlist.m3u8");
+        let r1_state = state.clone();
+        let r1_uri = uri.clone();
+        let r1 = tokio::spawn(async move { get(&r1_state, &r1_uri, None).await });
+
+        // Ждём, пока builder войдёт в copy-ветку (ffprobe уже запущен).
+        test_gates::wait_started(test_gates::CANCEL_MARKER).await;
+
+        // До разрешения карты в БД нет: builder висит на гейте 2 перед сохранением.
+        assert!(
+            state
+                .db
+                .get_segment_map(file_id, "copy")
+                .await
+                .unwrap()
+                .is_none(),
+            "карта не должна сохраниться до разрешения"
+        );
+
+        // Обрыв клиента: R1 абортится. Builder владеет guard'ом и обрыв переживает.
+        r1.abort();
+        assert!(r1.await.unwrap_err().is_cancelled());
+
+        // Разрешаем builder'у завершиться: карта сохраняется, хотя клиент уже отключился.
+        test_gates::open_finish(test_gates::CANCEL_MARKER);
+
+        // Строка появляется в БД (builder-задача работает асинхронно — poll с таймаутом).
+        let saved = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if state
+                    .db
+                    .get_segment_map(file_id, "copy")
+                    .await
+                    .unwrap()
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(
+            saved.is_ok(),
+            "карта должна сохраниться даже после обрыва запроса"
+        );
+
+        // R2: cache-hit — плейлист отдаётся без нового sweep'а.
+        let (status, _, _) = get(&state, &uri, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            segments::ffprobe_scans::cancel(),
+            1,
+            "sweep ровно один: R2 обязан попасть в кэш"
+        );
+    }
+
+    /// Задача 4: prewarm прогревает холодный файл (строка карты появляется, файл выпадает
+    /// из очереди); второй прогон — no-op (нечего строить).
+    #[tokio::test]
+    async fn prewarm_warms_cold_file_and_second_run_is_noop() {
+        if !ffmpeg_available() {
+            eprintln!("SKIP: ffmpeg/ffprobe недоступны");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        // Явные keyframes (0 и 4 с) — прогрев идёт под copy-профилем, не через fallback.
+        let file = make_fixture_with_keyframes(tmp.path(), "prewarm_aac.mp4", "aac", 8, "0,4");
+        let (state, _id) = state_with_movie(&file, "aac").await;
+
+        let candidates = state.db.get_prewarm_candidates(20).await.unwrap();
+        assert_eq!(candidates.len(), 1, "фикстура должна быть в очереди");
+        let file_id = candidates[0].id;
+
+        prewarm_once(&state).await;
+
+        // Копия-профиль (h264/aac) → строка под ключом "copy", очередь пуста.
+        assert!(
+            state
+                .db
+                .get_segment_map(file_id, "copy")
+                .await
+                .unwrap()
+                .is_some(),
+            "prewarm должен сохранить карту"
+        );
+        assert!(
+            state
+                .db
+                .get_prewarm_candidates(20)
+                .await
+                .unwrap()
+                .is_empty(),
+            "прогретый файл обязан выпасть из очереди (NOT EXISTS любой строки)"
+        );
+
+        // Второй прогон: очередь пуста — no-op, карта не портится.
+        let before = state.db.get_segment_map(file_id, "copy").await.unwrap();
+        prewarm_once(&state).await;
+        assert_eq!(
+            state.db.get_segment_map(file_id, "copy").await.unwrap(),
+            before,
+            "второй прогон не должен менять карту"
+        );
+    }
+
+    /// Задача 4: HEVC под legacy-профилем (без HEVC-caps) даёт transcode_video → grid-строка
+    /// под ключом "v". Grid не требует ffprobe, поэтому файл может не существовать.
+    #[tokio::test]
+    async fn prewarm_hevc_file_gets_grid_row_without_ffprobe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("prewarm_hevc.mp4");
+        std::fs::write(&file, b"not a real video").unwrap();
+        let (state, _id) = state_with_codecs(&file, "hevc", "aac", 100).await;
+
+        let candidates = state.db.get_prewarm_candidates(20).await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        let file_id = candidates[0].id;
+
+        prewarm_once(&state).await;
+
+        assert!(
+            state
+                .db
+                .get_segment_map(file_id, "v")
+                .await
+                .unwrap()
+                .is_some(),
+            "HEVC должен получить grid-строку под профилем v"
+        );
+        assert!(
+            state
+                .db
+                .get_prewarm_candidates(20)
+                .await
+                .unwrap()
+                .is_empty(),
+            "файл обязан выпасть из очереди после grid-строки"
+        );
+    }
+
+    /// Задача 4: copy-построение падает (файл отсутствует — ffprobe не может прочитать
+    /// индекс) → хелпер делает fallback на перекодирование видео и сохраняет grid-строку;
+    /// прогон НЕ прерывается (ошибка построения ≠ ошибка записи), очередь движется дальше.
+    #[tokio::test]
+    async fn prewarm_copy_failure_falls_back_to_grid_and_queue_continues() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("prewarm_missing.mp4");
+        // Файл намеренно не создан.
+        let (state, _id) = state_with_movie(&missing, "aac").await;
+
+        let candidates = state.db.get_prewarm_candidates(20).await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        let file_id = candidates[0].id;
+
+        prewarm_once(&state).await;
+
+        // Fallback-строка под "v" есть, под "copy" — нет; файл выпал из очереди.
+        assert!(
+            state
+                .db
+                .get_segment_map(file_id, "v")
+                .await
+                .unwrap()
+                .is_some(),
+            "fallback обязан сохранить grid-строку"
+        );
+        assert!(
+            state
+                .db
+                .get_segment_map(file_id, "copy")
+                .await
+                .unwrap()
+                .is_none(),
+            "copy-строка не должна появиться после провала copy-построения"
+        );
+        assert!(
+            state
+                .db
+                .get_prewarm_candidates(20)
+                .await
+                .unwrap()
+                .is_empty(),
+            "файл обязан выпасть из очереди после fallback-строки"
+        );
+    }
+
+    /// Задача 4: пропуск файла по таймауту ожидания guard'а не останавливает прогон —
+    /// следующий кандидат в очереди прогревается. Второй кандидат — HEVC: grid-построение
+    /// чистое вычисление (без subprocess), гарантированно укладывается в урезанный лимит,
+    /// так что проверка детерминированная.
+    #[tokio::test]
+    async fn prewarm_guard_timeout_skips_file_and_continues_queue() {
+        if !ffmpeg_available() {
+            eprintln!("SKIP: ffmpeg/ffprobe недоступны");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let held_file = make_fixture(tmp.path(), "prewarm_held.mp4", "aac");
+        let (state, _id) = state_with_movie(&held_file, "aac").await;
+
+        // Второй холодный файл (HEVC → grid-строка "v", построение без ffprobe) — кандидат
+        // очереди №2 (ORDER BY id).
+        let next_file = tmp.path().join("prewarm_hevc_next.mp4");
+        std::fs::write(&next_file, b"not a real video").unwrap();
+        let next_id = state
+            .db
+            .insert_media_file(&MediaFile {
+                id: 0,
+                file_path: next_file,
+                duration: Some(100),
+                resolution: None,
+                video_codec: Some("hevc".into()),
+                audio_codec: Some("aac".into()),
+                video_bitrate: None,
+                pix_fmt: Some("yuv420p".into()),
+                field_order: None,
+                audio_tracks: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        // Занятой guard первого файла: prewarm возьмёт его по таймауту и пропустит.
+        let held_id = state
+            .db
+            .get_prewarm_candidates(20)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|c| c.file_path == held_file)
+            .map(|c| c.id)
+            .unwrap();
+        let held_guard = state.segment_flights.guard_for((held_id, "copy")).await;
+        let _held = held_guard.lock().await;
+
+        // Урезанный лимит ожидания вместо реальных 330 с — параметром, не глобальным
+        // static: параллельные prewarm-тесты не должны подхватить чужой лимит.
+        prewarm_once_with_wait(&state, Duration::from_millis(200)).await;
+
+        // Первый файл пропущен: строки нет, в очереди остался (самоисцеление позже).
+        assert!(
+            state
+                .db
+                .get_segment_map(held_id, "copy")
+                .await
+                .unwrap()
+                .is_none(),
+            "файл под занятым guard'ом обязан быть пропущен по таймауту"
+        );
+        let still_queued = state
+            .db
+            .get_prewarm_candidates(20)
+            .await
+            .unwrap()
+            .into_iter()
+            .any(|c| c.id == held_id);
+        assert!(still_queued, "пропущенный файл обязан остаться в очереди");
+
+        // Очередь движется дальше: второй кандидат прогрет (grid-строка под "v").
+        assert!(
+            state
+                .db
+                .get_segment_map(next_id, "v")
+                .await
+                .unwrap()
+                .is_some(),
+            "очередь обязана движется дальше пропущенного файла"
+        );
+    }
+
+    /// Задача 5 (prewarm): ошибка записи БД → ранний выход всего прогона — иначе следующий
+    /// батч выберет тот же файл снова и уйдёт в петлю (якорь — паттерн `backfill_audio_tracks`).
+    /// Ошибка записи инъецируется швом: триггер SQLite с условием прерывает INSERT в
+    /// `media_file_segments` только для файла A; выборка очереди (`NOT EXISTS` — это SELECT)
+    /// и cache-check продолжают работать. Оба файла — HEVC: grid-построение чистое вычисление,
+    /// ffprobe не запускается, файлы на диске не нужны. Если ранний выход сломан (continue
+    /// вместо return), файл B построится и сохранится (триггер падает только на A) и выпадет
+    /// из очереди — тест упадёт.
+    #[tokio::test]
+    async fn prewarm_write_error_stops_whole_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a_path = tmp.path().join("prewarm_writefail_a.mp4");
+        let b_path = tmp.path().join("prewarm_writefail_b.mp4");
+
+        // Файл A — стандартным хелпером, файл B — прямым insert (ORDER BY id: A первый).
+        let (state, _id) = state_with_codecs(&a_path, "hevc", "aac", 100).await;
+        let b_id = state
+            .db
+            .insert_media_file(&MediaFile {
+                id: 0,
+                file_path: b_path,
+                duration: Some(100),
+                resolution: None,
+                video_codec: Some("hevc".into()),
+                audio_codec: Some("aac".into()),
+                video_bitrate: None,
+                pix_fmt: Some("yuv420p".into()),
+                field_order: None,
+                audio_tracks: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        let candidates = state.db.get_prewarm_candidates(20).await.unwrap();
+        assert_eq!(candidates.len(), 2, "обе фикстуры должны быть в очереди");
+        let a_id = candidates[0].id;
+        assert!(a_id < b_id, "файл A должен идти в очереди первым");
+
+        // Шов: обрываем запись только для A. Триггер BEFORE INSERT на SELECT не влияет.
+        sqlx::query(&format!(
+            "CREATE TRIGGER fail_write_a BEFORE INSERT ON media_file_segments
+             WHEN NEW.file_id = {a_id}
+             BEGIN
+                 SELECT RAISE(ABORT, 'test write failure');
+             END"
+        ))
+        .execute(&state.db.pool)
+        .await
+        .unwrap();
+
+        prewarm_once(&state).await;
+
+        // Прогон прерван на ошибке первого файла: B не тронут — оба остались в очереди.
+        let remaining: Vec<u64> = state
+            .db
+            .get_prewarm_candidates(20)
+            .await
+            .unwrap()
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(
+            remaining,
+            vec![a_id, b_id],
+            "ошибка записи обязана прерывать весь прогон: B не должен строиться"
+        );
     }
 }

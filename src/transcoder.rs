@@ -122,10 +122,10 @@ impl Stream for AudioTranscoder {
                                 Poll::Ready(None)
                             } else {
                                 error!("ffmpeg завершился с ошибкой: {:?}", status.code());
-                                Poll::Ready(Some(Err(std::io::Error::new(
-                                    std::io::ErrorKind::Other,
-                                    format!("ffmpeg завершился с ошибкой: {:?}", status.code()),
-                                ))))
+                                Poll::Ready(Some(Err(std::io::Error::other(format!(
+                                    "ffmpeg завершился с ошибкой: {:?}",
+                                    status.code()
+                                )))))
                             }
                         }
                         Ok(None) => {

@@ -40,7 +40,7 @@ pub fn create_token(
     let claims = Claims {
         user_id,
         username: username.to_string(),
-        exp: expiration.timestamp() as i64,
+        exp: expiration.timestamp(),
     };
 
     let secret = get_secret_key(config);

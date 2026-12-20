@@ -12,9 +12,41 @@ use serde_json::Value;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 pub const FFMPEG_BIN: &str = "ffmpeg";
 pub const FFPROBE_BIN: &str = "ffprobe";
+
+/// Серверный лимит на исполнение ffprobe (cold-start sweep индекса keyframes). По истечении
+/// процесс убивается (`kill_on_drop`), вызывающий получает [`ProbeTimeoutError`]. Константа —
+/// единый источник для таймаута ожидания prewarm-хелпера (задача 4: лимит + маржа).
+/// Начальный серверный лимит; корректируется по замерам prewarm-очереди.
+pub const FFPROBE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Сколько раз ffprobe был убит по таймауту. Ненулевое значение — контекст для диагностики
+/// повторных sweep'ей: «файл патологический» = повтор под тем же ключом на фоне этих киллов.
+pub static FFPROBE_TIMEOUT_KILLS: AtomicU64 = AtomicU64::new(0);
+
+/// ffprobe превысил [`FFPROBE_TIMEOUT`] и был убит. Отдельный тип, а не обычный `bail!`:
+/// вызывающий (prewarm-хелпер, тесты) различает «скан упал» и «скан убит по лимиту» —
+/// первое лечит fallback, второе означает, что файл патологический для данного хранения.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeTimeoutError {
+    pub timeout: Duration,
+}
+
+impl std::fmt::Display for ProbeTimeoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ffprobe превысил лимит {} с — убит",
+            self.timeout.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for ProbeTimeoutError {}
 
 /// Общие для всех наших вызовов флаги: не спрашивать ничего у stdin и не сыпать баннером.
 fn base_args() -> Vec<OsString> {
@@ -102,21 +134,45 @@ pub fn probe_format_json(file_path: &Path) -> Result<Value> {
 ///
 /// Работа идёт по пакетам, а не по кадрам: это чтение индекса контейнера, без декодирования —
 /// на порядки быстрее, чем `-skip_frame nokey`.
-pub fn probe_video_packets_csv(file_path: &Path) -> Result<String> {
-    let output = Command::new(FFPROBE_BIN)
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "packet=pts_time,dts_time,flags",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(file_path)
-        .output()
-        .context("Не удалось запустить ffprobe для индекса keyframes")?;
+///
+/// Асинхронная и с жёстким лимитом [`FFPROBE_TIMEOUT`]: вызывается из single-flight-построения
+/// карт сегментов, где зависший процесс держал бы per-key guard навсегда (задача 7). По таймауту
+/// процесс убивается (`kill_on_drop(true)`; tokio-рантайм собирает его статус — зомби не остаётся)
+/// и возвращается [`ProbeTimeoutError`]. Аргументы и их порядок не изменялись — ADR 0002.
+pub async fn probe_video_packets_csv(file_path: &Path) -> Result<String> {
+    probe_packets(PathBuf::from(FFPROBE_BIN), FFPROBE_TIMEOUT, file_path).await
+}
+
+/// Probe с явными бинарём и лимитом. Тест-шов задачи 7 — параметры, а не глобальный override:
+/// глобальный static подхватил бы «зависающую» фикстуру у *реального* вызова ffprobe
+/// параллельного теста того же процесса (тесты исполняются в параллельных тредах одного
+/// бинаря), а явные параметры не оставляют общего изменяемого состояния.
+pub(crate) async fn probe_packets(
+    bin: PathBuf,
+    timeout: Duration,
+    file_path: &Path,
+) -> Result<String> {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "packet=pts_time,dts_time,flags",
+        "-of",
+        "csv=p=0",
+    ])
+    .arg(file_path)
+    .kill_on_drop(true);
+
+    let output = match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(res) => res.context("Не удалось запустить ffprobe для индекса keyframes")?,
+        Err(_) => {
+            FFPROBE_TIMEOUT_KILLS.fetch_add(1, Ordering::Relaxed);
+            return Err(ProbeTimeoutError { timeout }.into());
+        }
+    };
 
     if !output.status.success() {
         anyhow::bail!(
@@ -995,5 +1051,82 @@ mod audio_track_tests {
             .to_args(),
         );
         assert_eq!(stream, vec!["0:v:0".to_string(), "0:a:2".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod probe_timeout_tests {
+    use super::*;
+
+    /// Задача 7: зависший ffprobe убивается по таймауту (`kill_on_drop`), вызывающий получает
+    /// [`ProbeTimeoutError`] с тем же лимитом, счётчик киллов инкрементится, **процесс
+    /// действительно завершён** (опрашивается `kill -0`).
+    ///
+    /// Фикстура пишет свой PID и делает `exec sleep 30`: `exec` заменяет процесс shell'а
+    /// sleep'ом под тем же PID — без `exec` убийство shell-родителя могло бы оставить
+    /// дочерний `sleep` сиротой, и проверка «процесс мёртв» проверяла бы не то.
+    #[tokio::test]
+    async fn hanging_probe_is_killed_by_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let hang = dir.path().join("ffprobe-hang.sh");
+        let pidfile = dir.path().join("hang.pid");
+        std::fs::write(
+            &hang,
+            format!(
+                "#!/bin/sh\necho $$ > {}\nexec sleep 30\n",
+                pidfile.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hang, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let kills_before = FFPROBE_TIMEOUT_KILLS.load(Ordering::Relaxed);
+        let timeout = Duration::from_millis(300);
+        let result = probe_packets(hang, timeout, Path::new("/anywhere.mp4")).await;
+
+        let err = result.expect_err("зависший ffprobe должен быть убит по таймауту");
+        let killed = err
+            .downcast_ref::<ProbeTimeoutError>()
+            .expect("ошибка должна быть ProbeTimeoutError, а не ошибкой запуска/парсинга");
+        assert_eq!(killed.timeout, timeout);
+        assert_eq!(
+            FFPROBE_TIMEOUT_KILLS.load(Ordering::Relaxed),
+            kills_before + 1,
+            "счётчик киллов должен инкрементиться"
+        );
+
+        // Процесс действительно мёртв: у фикстуры была доля секунды записать PID (sh
+        // стартует за миллисекунды, задолго до 300 мс), затем poll'им kill -0 до отказа
+        // процесса. Уже реапнутый процесс проходит проверку сразу — это корректно.
+        let pid: u32 = {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(s) = std::fs::read_to_string(&pidfile) {
+                    break s.trim().parse().expect("PID фикстуры");
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "фикстура не успела записать PID"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let alive = |pid: u32| {
+            Command::new("kill")
+                .arg("-0")
+                .arg(pid.to_string())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while alive(pid) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "процесс {pid} не завершился после kill_on_drop"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }

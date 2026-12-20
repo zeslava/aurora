@@ -372,10 +372,15 @@ pub async fn build_segment_map(
         return Ok(SegmentMap::Grid(grid_map(duration)));
     }
 
-    let path = file_path.to_path_buf();
-    let keyframes = tokio::task::spawn_blocking(move || probe_keyframes(&path))
-        .await
-        .context("Задача чтения keyframes прервана")?;
+    // Цепочка sync/async (задача 7): build_segment_map (async) → probe_keyframes (async) →
+    // probe_video_packets_csv (async, tokio::process + таймаут). Прежний spawn_blocking вокруг
+    // запуска процесса убран: в синхронном замыкании async-функцию вызвать нельзя.
+    let keyframes = probe_keyframes(file_path).await;
+
+    // Точка инкремента тест-счётчика (задача 5): сразу после возврата probe_keyframes,
+    // независимо от исхода match. Grid-ветка (ранний return до ffprobe) не инкрементится.
+    #[cfg(test)]
+    ffprobe_scans::note(file_path);
 
     match keyframes {
         Ok(kf) if kf.len() > 1 => Ok(SegmentMap::Keyframes(collapse_keyframes(&kf, duration))),
@@ -425,10 +430,56 @@ fn collapse_keyframes(keyframes: &[f64], duration: f64) -> Boundaries {
 /// Берётся `dts`, а не `pts`: выходной `-ss` в ffmpeg отбрасывает пакет по dts, и граница,
 /// поставленная в pts keyframe (при B-кадрах он на кадр-другой больше dts), выкинула бы сам
 /// keyframe — сегмент начался бы со следующего, оставив дыру в видео.
-fn probe_keyframes(file_path: &Path) -> Result<Vec<f64>> {
-    Ok(parse_keyframe_csv(&ffmpeg::probe_video_packets_csv(
-        file_path,
-    )?))
+///
+/// Асинхронная (задача 7): запуск ffprobe — `tokio::process` с таймаутом внутри
+/// [`ffmpeg::probe_video_packets_csv`]; `spawn_blocking` оставлен только для ресурсоёмкого
+/// разбора CSV (на большом файле это сотни мегабайт текста).
+async fn probe_keyframes(file_path: &Path) -> Result<Vec<f64>> {
+    let csv = ffmpeg::probe_video_packets_csv(file_path).await?;
+    tokio::task::spawn_blocking(move || parse_keyframe_csv(&csv))
+        .await
+        .context("Задача разбора keyframes прервана")
+}
+
+/// Тест-счётчик ffprobe-сканов (задача 5). Инкремент только для файлов с тестовым маркером в
+/// пути: существующие ≥9 тестов с h264-фикстурами мьютекс не берут и продолжают конкурентно
+/// инкрементировать — маркер в имени фикстуры и есть механизм изоляции (мьютекс отклонён,
+/// PATH-shim отклонён: edition 2024, `std::env::set_var` unsafe). Счётчики per-prefix, чтобы
+/// burst- и C+-тесты не конфликтовали при параллельном `cargo test`.
+#[cfg(test)]
+pub(crate) mod ffprobe_scans {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Маркеры фикстур тестов single-flight. Distinctive-константы гарантированно отсутствуют
+    /// в именах фикстур остальных тестов (`movie_ac3.mkv`, `movie_aac.mp4`, `{shape.name}.{ext}`).
+    const BURST_MARKER: &str = "egm_burst_";
+    const CANCEL_MARKER: &str = "egm_cancel_";
+
+    static BURST_SCANS: AtomicUsize = AtomicUsize::new(0);
+    static CANCEL_SCANS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) fn note(file_path: &Path) {
+        let name = file_path.to_string_lossy();
+        if name.contains(BURST_MARKER) {
+            BURST_SCANS.fetch_add(1, Ordering::SeqCst);
+        } else if name.contains(CANCEL_MARKER) {
+            CANCEL_SCANS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn burst() -> usize {
+        BURST_SCANS.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn cancel() -> usize {
+        CANCEL_SCANS.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn reset() {
+        BURST_SCANS.store(0, Ordering::SeqCst);
+        CANCEL_SCANS.store(0, Ordering::SeqCst);
+    }
 }
 
 /// Парсит вывод `ffprobe ... -of csv=p=0` вида `12.345000,12.303000,K__`, оставляя только
@@ -444,10 +495,10 @@ fn parse_keyframe_csv(stdout: &str) -> Vec<f64> {
         if !flags.starts_with('K') {
             continue;
         }
-        if let Ok(t) = dts.parse::<f64>().or_else(|_| pts.parse::<f64>()) {
-            if t.is_finite() {
-                times.push(t);
-            }
+        if let Ok(t) = dts.parse::<f64>().or_else(|_| pts.parse::<f64>())
+            && t.is_finite()
+        {
+            times.push(t);
         }
     }
     times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));

@@ -93,9 +93,11 @@ pub fn scan_directory(path: &Path) -> Result<ScanResult> {
 ///
 /// Группируем по (директория, название, год): один «part 1» без соседей —
 /// это просто фильм, у которого номер части попал в имя.
+/// Группа «part N»-файлов одного фильма: (директория, название, год) → [(номер части, фильм)].
+type MultipartGroups = BTreeMap<(PathBuf, String, Option<u32>), Vec<(u32, ScannedMovie)>>;
+
 fn split_multipart_movies(movies: Vec<ScannedMovie>) -> (Vec<ScannedMovie>, Vec<ScannedSeries>) {
-    let mut groups: BTreeMap<(PathBuf, String, Option<u32>), Vec<(u32, ScannedMovie)>> =
-        BTreeMap::new();
+    let mut groups: MultipartGroups = BTreeMap::new();
     let mut singles = Vec::new();
 
     for movie in movies {

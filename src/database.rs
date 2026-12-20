@@ -9,7 +9,7 @@ use sqlx::{
     Row,
     sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions},
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 /// База данных
@@ -18,22 +18,29 @@ pub struct Database {
     pub pool: SqlitePool,
 }
 
+/// Кандидат prewarm-очереди карт сегментов: всё, что нужно для вычисления профиля
+/// и построения карты **без** резолва медиа-сущности (задача 3).
+pub struct PrewarmCandidate {
+    pub id: u64,
+    pub file_path: PathBuf,
+    pub duration: Option<u64>,
+    /// Момент добавления файла — начало отсчёта метрики времени готовности (задача 6).
+    pub created_at: DateTime<Utc>,
+    pub video_codec: Option<String>,
+    pub pix_fmt: Option<String>,
+    pub field_order: Option<String>,
+    pub audio_codec: Option<String>,
+    pub audio_tracks: Vec<AudioTrack>,
+}
+
 impl Database {
     /// Создает новое подключение к базе данных
     pub async fn new(database_url: &str) -> Result<Self> {
-        use std::path::Path;
-
         // Убираем префикс "sqlite:" если он есть
-        let mut db_path_str = if database_url.starts_with("sqlite:") {
-            &database_url[7..]
-        } else {
-            database_url
-        };
+        let db_path_str = database_url.strip_prefix("sqlite:").unwrap_or(database_url);
 
         // Убираем "./" в начале пути, если есть
-        if db_path_str.starts_with("./") {
-            db_path_str = &db_path_str[2..];
-        }
+        let db_path_str = db_path_str.strip_prefix("./").unwrap_or(db_path_str);
 
         // Разрешаем путь (преобразуем относительный в абсолютный)
         let db_path = if Path::new(db_path_str).is_absolute() {
@@ -45,13 +52,13 @@ impl Database {
         };
 
         // Создаем родительскую директорию, если она не существует
-        if let Some(parent) = db_path.parent() {
-            if !parent.exists() {
-                std::fs::create_dir_all(parent).context(format!(
-                    "Не удалось создать директорию для БД: {:?}",
-                    parent
-                ))?;
-            }
+        if let Some(parent) = db_path.parent()
+            && !parent.exists()
+        {
+            std::fs::create_dir_all(parent).context(format!(
+                "Не удалось создать директорию для БД: {:?}",
+                parent
+            ))?;
         }
 
         // Преобразуем путь в строку для sqlx
@@ -89,7 +96,7 @@ impl Database {
     pub async fn create_library(
         &self,
         name: &str,
-        path: &PathBuf,
+        path: &Path,
         library_type: &MediaType,
     ) -> Result<u64> {
         let type_str = match library_type {
@@ -166,7 +173,7 @@ impl Database {
     }
 
     /// Проверяет, есть ли уже файл с таким путём
-    pub async fn media_file_exists(&self, file_path: &PathBuf) -> Result<bool> {
+    pub async fn media_file_exists(&self, file_path: &Path) -> Result<bool> {
         let result = sqlx::query("SELECT COUNT(*) FROM media_files WHERE file_path = ?")
             .bind(file_path.to_string_lossy().as_ref())
             .fetch_one(&self.pool)
@@ -178,7 +185,7 @@ impl Database {
     }
 
     /// id уже известного файла по пути
-    pub async fn media_file_id(&self, file_path: &PathBuf) -> Result<Option<u64>> {
+    pub async fn media_file_id(&self, file_path: &Path) -> Result<Option<u64>> {
         let row = sqlx::query("SELECT id FROM media_files WHERE file_path = ?")
             .bind(file_path.to_string_lossy().as_ref())
             .fetch_optional(&self.pool)
@@ -232,7 +239,7 @@ impl Database {
     /// Сбрасывает отметку TMDB, чтобы метаданные перезапросились. Возвращает true при изменении.
     pub async fn refresh_movie_title(
         &self,
-        file_path: &PathBuf,
+        file_path: &Path,
         title: &str,
         year: Option<u32>,
     ) -> Result<bool> {
@@ -741,7 +748,7 @@ impl Database {
         }
 
         // Сортировка по времени просмотра (свежие сверху), затем ограничение.
-        items.sort_by(|a, b| b.last_watched.cmp(&a.last_watched));
+        items.sort_by_key(|b| std::cmp::Reverse(b.last_watched));
         items.truncate(limit.max(0) as usize);
 
         Ok(items)
@@ -884,6 +891,46 @@ impl Database {
                     row.get::<i64, _>(0) as u64,
                     PathBuf::from(row.get::<String, _>(1)),
                 )
+            })
+            .collect())
+    }
+
+    /// Кандидат prewarm-очереди карт сегментов (см. [`PrewarmCandidate`]).
+    /// Очередь prewarm: файлы с положительной длительностью, у которых ещё нет **никакой**
+    /// строки карты сегментов (задача 3). `duration > 0` отсекает файлы с `duration = 0`
+    /// (короче секунды / битый контейнер): `build_segment_map` бейлится на `duration > 0.0`
+    /// до grid-early-return, строки нет и ошибок записи нет — файл был бы вечным в очереди.
+    /// `NOT EXISTS` **любой** строки (не per-profile): файл с картой под любым ключом
+    /// (в т.ч. fallback-строкой) выпадает из выборки — голодания головы очереди нет.
+    pub async fn get_prewarm_candidates(&self, limit: i64) -> Result<Vec<PrewarmCandidate>> {
+        let rows = sqlx::query(
+            "SELECT id, file_path, duration, created_at, video_codec, pix_fmt, field_order,
+                    audio_codec, audio_tracks
+             FROM media_files
+             WHERE duration IS NOT NULL AND duration > 0
+               AND NOT EXISTS (
+                   SELECT 1 FROM media_file_segments s WHERE s.file_id = media_files.id
+               )
+             ORDER BY id LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .context("Не удалось получить очередь prewarm карт сегментов")?;
+
+        Ok(rows
+            .into_iter()
+            .map(|row| PrewarmCandidate {
+                id: row.get::<i64, _>(0) as u64,
+                file_path: PathBuf::from(row.get::<String, _>(1)),
+                duration: row.get::<Option<i64>, _>(2).map(|d| d as u64),
+                created_at: parse_created_at(row.get::<Option<String>, _>(3))
+                    .unwrap_or_else(chrono::Utc::now),
+                video_codec: row.get::<Option<String>, _>(4),
+                pix_fmt: row.get::<Option<String>, _>(5),
+                field_order: row.get::<Option<String>, _>(6),
+                audio_codec: row.get::<Option<String>, _>(7),
+                audio_tracks: audio_tracks_from_json(row.get::<Option<String>, _>(8)),
             })
             .collect())
     }
@@ -2032,6 +2079,107 @@ mod tests {
             db.get_segment_map(file_id, "copy").await.unwrap().unwrap(),
             "[0.0,5.0]"
         );
+    }
+
+    /// Очередь prewarm (задача 3): в выборку попадают только файлы с положительной
+    /// длительностью, у которых нет **никакой** строки в `media_file_segments`.
+    /// `NOT EXISTS` — не per-profile: файл с картой под любым ключом (в т.ч. fallback-строкой
+    /// `v`) выпадает из выборки, поэтому голодания головы очереди нет.
+    #[tokio::test]
+    async fn prewarm_queue_selects_only_cold_files_with_positive_duration() {
+        let db = test_db().await;
+
+        async fn add(db: &Database, path: &str, duration: Option<u64>) -> u64 {
+            db.insert_media_file(&MediaFile {
+                id: 0,
+                file_path: PathBuf::from(path),
+                duration,
+                resolution: None,
+                video_codec: Some("h264".into()),
+                audio_codec: Some("aac".into()),
+                video_bitrate: None,
+                pix_fmt: Some("yuv420p".into()),
+                field_order: None,
+                audio_tracks: Vec::new(),
+            })
+            .await
+            .unwrap()
+        }
+
+        // Тёплый файл: карта под «copy» — исключён.
+        let warm = add(&db, "/media/warm.mp4", Some(100)).await;
+        db.save_segment_map(warm, "copy", "[0.0,100.0]")
+            .await
+            .unwrap();
+        // Холодный файл — единственный кандидат.
+        let cold = add(&db, "/media/cold.mp4", Some(100)).await;
+        // duration NULL и duration = 0 — отсекаются (битый контейнер был бы вечным в очереди).
+        let no_duration = add(&db, "/media/null.mp4", None).await;
+        let zero_duration = add(&db, "/media/zero.mp4", Some(0)).await;
+        // Карта под другим профилем («v», fallback-строка) тоже исключает файл.
+        let warm_other_profile = add(&db, "/media/warm_v.mp4", Some(100)).await;
+        db.save_segment_map(warm_other_profile, "v", "[0.0,50.0]")
+            .await
+            .unwrap();
+
+        let candidates = db.get_prewarm_candidates(20).await.unwrap();
+        let ids: Vec<u64> = candidates.iter().map(|c| c.id).collect();
+        assert_eq!(
+            ids,
+            vec![cold],
+            "в очереди только холодный файл с положительной длительностью"
+        );
+
+        let candidate = &candidates[0];
+        assert_eq!(candidate.file_path, PathBuf::from("/media/cold.mp4"));
+        assert_eq!(candidate.duration, Some(100));
+        assert_eq!(candidate.video_codec.as_deref(), Some("h264"));
+        assert_eq!(candidate.pix_fmt.as_deref(), Some("yuv420p"));
+        assert_eq!(candidate.audio_codec.as_deref(), Some("aac"));
+        // created_at — начало отсчёта метрики времени готовности (задача 6): заполнен,
+        // а не подставлен дефолтным now при разборе.
+        let epoch_guard = chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert!(
+            candidate.created_at > epoch_guard,
+            "created_at должен быть разобран из БД, а не подставлен сейчас"
+        );
+        // Файлы с duration NULL/0 и файлы с любой строкой карты — вне выборки.
+        assert!(!ids.contains(&no_duration));
+        assert!(!ids.contains(&zero_duration));
+        assert!(!ids.contains(&warm));
+        assert!(!ids.contains(&warm_other_profile));
+    }
+
+    /// Лимит очереди: возвращаются первые `limit` кандидатов в порядке id.
+    #[tokio::test]
+    async fn prewarm_queue_respects_limit() {
+        let db = test_db().await;
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            let id = db
+                .insert_media_file(&MediaFile {
+                    id: 0,
+                    file_path: PathBuf::from(format!("/media/cold{i}.mp4")),
+                    duration: Some(100),
+                    resolution: None,
+                    video_codec: None,
+                    audio_codec: None,
+                    video_bitrate: None,
+                    pix_fmt: None,
+                    field_order: None,
+                    audio_tracks: Vec::new(),
+                })
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+
+        let candidates = db.get_prewarm_candidates(2).await.unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].id, ids[0]);
+        assert_eq!(candidates[1].id, ids[1]);
     }
 
     /// Пропавшие с диска файлы удаляются вместе с фильмами и опустевшими сериалами,

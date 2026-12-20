@@ -144,6 +144,9 @@ async fn main() -> Result<()> {
         scan_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
         pairing,
         tmdb,
+        segment_flights: Arc::new(server::SegmentFlightRegistry::default()),
+        prewarm_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        prewarm_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
 
     // Догружаем метаданные, не полученные в прошлых запусках (например, ключ добавили позже)
