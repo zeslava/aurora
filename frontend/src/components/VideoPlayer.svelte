@@ -676,15 +676,11 @@
     controlsTimeout = window.setTimeout(() => {
       if (!isPlaying) return;
       showControls = false;
-      // При открытом drawer безусловно не паркуем фокус на idleEl: D-pad ослепнет
-      // (data-no-spatial), а Back провалится в выход из плеера. Перевод фокуса на активный
-      // пункт — только если фокус ВНЕ drawer'а (триггер, другой контрол, body/idleEl):
-      // если фокус уже на пункте списка, инвариант «drawer открыт ⇒ фокус внутри drawer'а»
-      // уже держится, а перевод телепортировал бы фокус с просматриваемого пункта.
-      if (audioDrawerOpen) {
-        if (!audioListEl?.contains(document.activeElement)) focusActiveAudioItem();
-        return;
-      }
+      // Drawer автоскрывается тем же таймером, что и контролы (решение пользователя в чате
+      // после ручного теста — заменяет исходное «живёт до явного закрытия»). Закрываем до
+      // перевода фокуса: иначе фокус останется на кнопке, которую {#if} уберёт из DOM,
+      // и упадёт на body.
+      if (audioDrawerOpen) audioDrawerOpen = false;
       // Панель уехала — фокус нельзя оставлять на невидимой кнопке
       if (focusInUi()) parkFocus();
     }, 3000);
@@ -1228,18 +1224,20 @@
     font-size: var(--text-lg);
   }
 
-  /* Боковой drawer: диалогоподобный слой поверх кадра (--z-modal), въезжает справа. */
+  /* Боковой drawer: прижат к правому краю и во всю высоту .player, въезжает справа.
+     Скруглены только левые углы: у правого края экрана скругление дало бы «вырез». */
   .audio-drawer {
     position: absolute;
-    top: var(--space-4);
-    right: var(--space-4);
-    bottom: var(--space-4);
+    top: 0;
+    right: 0;
+    bottom: 0;
     z-index: var(--z-modal);
     display: flex;
     flex-direction: column;
     width: var(--audio-drawer-width);
     /* Узкий вьюпорт: панель не выезжает за левый край .player */
     max-width: calc(100% - 2 * var(--space-4));
+    border-radius: var(--radius-lg) 0 0 var(--radius-lg);
     padding: var(--space-4);
     animation: audio-drawer-in var(--transition-slow);
   }
