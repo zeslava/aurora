@@ -2,7 +2,7 @@
   import Hls from 'hls.js';
   import { tick, untrack, type Snippet } from 'svelte';
   import { apiClient } from '../api/client';
-  import { audioDrawer, closeAudioDrawerState } from '../lib/audioDrawer.svelte';
+  import { audioDrawer, closeAudioDrawerState, openAudioDrawerState } from '../lib/audioDrawer.svelte';
   import type { AudioTrack } from '../types';
 
   interface Props {
@@ -293,7 +293,7 @@
   };
 
   const openAudioDrawer = async () => {
-    audioDrawerOpen = true;
+    openAudioDrawerState();
     await tick();
     focusActiveAudioItem();
   };
@@ -1063,7 +1063,7 @@
   {#if audioDrawerOpen}
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
     <div
-      class="audio-drawer surface-glass"
+      class="audio-drawer"
       role="dialog"
       aria-label="Звук"
       tabindex="-1"
@@ -1241,6 +1241,10 @@
     /* Узкий вьюпорт: панель не выезжает за левый край .player */
     max-width: calc(100% - 2 * var(--space-4));
     border-radius: var(--radius-lg) 0 0 var(--radius-lg);
+    /* Плотная поверхность вместо surface-glass: backdrop-filter поверх движущегося
+       кадра заставляет композитор ТВ перерисовывать панель на каждой кадр-видео —
+       плеер дёргается при открытии. Анимация без размытия остаётся дешёвой. */
+    background-color: var(--surface);
     padding: var(--space-4);
     animation: audio-drawer-in var(--transition-slow);
   }

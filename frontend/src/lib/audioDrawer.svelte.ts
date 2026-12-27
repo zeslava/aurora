@@ -10,6 +10,10 @@ export const audioDrawer = $state({
   closedAt: 0,
 });
 
+export const openAudioDrawerState = () => {
+  audioDrawer.open = true;
+};
+
 export const closeAudioDrawerState = () => {
   if (audioDrawer.open) audioDrawer.closedAt = Date.now();
   audioDrawer.open = false;
