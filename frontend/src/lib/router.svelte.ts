@@ -1,4 +1,5 @@
 import { apiClient } from '../api/client';
+import { audioDrawer, closeAudioDrawerState } from './audioDrawer.svelte';
 
 // В упакованном приложении (file://) путь страницы — не '/', поэтому
 // history-роутинг не находит маршрутов; используем #-фрагмент
@@ -55,7 +56,23 @@ class Router {
 
   constructor() {
     const sync = () => {
-      this.path = currentPath();
+      const next = currentPath();
+      // Back при открытом (или только что закрытом keydown-хендлером) drawer'е: закрыть
+      // панель и отменить навигацию. На ТВ-оболочках Back иногда приходит как history-
+      // навигация webview'а мимо keydown — иначе просмотр прерывается вместо закрытия
+      // панели. go(1) возвращает запись истории, которую прокрутил webview.
+      if (isWatch(this.path) && !isWatch(next)) {
+        if (audioDrawer.open) {
+          closeAudioDrawerState();
+          history.go(1);
+          return;
+        }
+        if (Date.now() - audioDrawer.closedAt < 500) {
+          history.go(1);
+          return;
+        }
+      }
+      this.path = next;
     };
     window.addEventListener(useHash ? 'hashchange' : 'popstate', sync);
   }

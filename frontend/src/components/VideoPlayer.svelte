@@ -2,6 +2,7 @@
   import Hls from 'hls.js';
   import { tick, untrack, type Snippet } from 'svelte';
   import { apiClient } from '../api/client';
+  import { audioDrawer, closeAudioDrawerState } from '../lib/audioDrawer.svelte';
   import type { AudioTrack } from '../types';
 
   interface Props {
@@ -78,8 +79,10 @@
   let currentTime = $state(startTime);
   let isFullscreen = $state(false);
   let showControls = $state(true);
-  // Drawer — отдельный слой внутри .player: не прячется вместе с контролами (showControls)
-  let audioDrawerOpen = $state(false);
+  // Drawer — отдельный слой внутри .player: не прячется вместе с контролами (showControls).
+  // Состояние живёт в lib/audioDrawer.svelte: роутер видит его при popstate — на ТВ-оболочках
+  // Back может приходить как history-навигация webview'а мимо keydown-хендлеров.
+  let audioDrawerOpen = $derived(audioDrawer.open);
 
   // Снимок id: при размонтировании родитель уже мог обнулить своё состояние,
   // а teardown-эффекты читают пропсы лениво (геттеры) — отсюда падение на null
@@ -300,7 +303,7 @@
   // вести фокус на триггер: при скрытых контролах триггер под visibility: hidden,
   // и .focus() по нему — no-op, фокус упал бы на body.
   const closeAudioDrawer = async () => {
-    audioDrawerOpen = false;
+    closeAudioDrawerState();
     resetControlsTimeout();
     await tick();
     audioToggleEl?.focus();
@@ -680,7 +683,7 @@
       // после ручного теста — заменяет исходное «живёт до явного закрытия»). Закрываем до
       // перевода фокуса: иначе фокус останется на кнопке, которую {#if} уберёт из DOM,
       // и упадёт на body.
-      if (audioDrawerOpen) audioDrawerOpen = false;
+      if (audioDrawer.open) closeAudioDrawerState();
       // Панель уехала — фокус нельзя оставлять на невидимой кнопке
       if (focusInUi()) parkFocus();
     }, 3000);
