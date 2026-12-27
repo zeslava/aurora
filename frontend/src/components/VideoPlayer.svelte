@@ -78,7 +78,8 @@
   let currentTime = $state(startTime);
   let isFullscreen = $state(false);
   let showControls = $state(true);
-  let audioMenuOpen = $state(false);
+  // Drawer — отдельный слой внутри .player: не прячется вместе с контролами (showControls)
+  let audioDrawerOpen = $state(false);
 
   // Снимок id: при размонтировании родитель уже мог обнулить своё состояние,
   // а teardown-эффекты читают пропсы лениво (геттеры) — отсюда падение на null
@@ -275,34 +276,41 @@
     } catch {
       // Приватный режим/выключенное хранилище — выбор просто не переживёт перезагрузку.
     }
-    audioMenuOpen = false;
-    audioMenuToggleEl?.focus();
+    // Drawer остаётся открытым: фокус остаётся на выбранном пункте, активный обновляется реактивно.
   };
 
-  let audioMenuEl = $state<HTMLUListElement | undefined>(undefined);
-  let audioMenuToggleEl = $state<HTMLButtonElement | undefined>(undefined);
+  let audioListEl = $state<HTMLUListElement | undefined>(undefined);
+  let audioToggleEl = $state<HTMLButtonElement | undefined>(undefined);
 
-  // На ТВ список открывается «с текущей дорожки»: без явного фокуса D-pad начинает
-  // ходить от кнопки, и первое нажатие вниз прыгает в середину списка.
-  const toggleAudioMenu = async () => {
-    audioMenuOpen = !audioMenuOpen;
-    if (!audioMenuOpen) return;
+  // На ТВ drawer открывается «с текущей дорожки»: без явного фокуса D-pad начинает
+  // ходить от триггера, и первое нажатие вниз прыгает в середину списка.
+  const focusActiveAudioItem = () => {
+    const active = audioListEl?.querySelector<HTMLButtonElement>('.audio-drawer__item--active');
+    (active ?? audioListEl?.querySelector<HTMLButtonElement>('.audio-drawer__item'))?.focus();
+  };
+
+  const openAudioDrawer = async () => {
+    audioDrawerOpen = true;
     await tick();
-    const active = audioMenuEl?.querySelector<HTMLButtonElement>('.audio-menu__item--active');
-    (active ?? audioMenuEl?.querySelector<HTMLButtonElement>('.audio-menu__item'))?.focus();
+    focusActiveAudioItem();
   };
 
-  // Пока список открыт, стрелки ходят только по нему: глобальная spatial-навигация
-  // считает соседей по геометрии и с середины списка уводит фокус на кнопки плеера.
-  const onAudioMenuKeydown = (e: KeyboardEvent) => {
-    if (e.keyCode === 461 || e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      audioMenuOpen = false;
-      audioMenuToggleEl?.focus();
-      return;
-    }
+  // Закрытие: сначала ре-показать контролы и сбросить таймер автоскрытия, дать DOM
+  // микротаску (в Svelte 5 смена showControls применяется в микротаске) и только потом
+  // вести фокус на триггер: при скрытых контролах триггер под visibility: hidden,
+  // и .focus() по нему — no-op, фокус упал бы на body.
+  const closeAudioDrawer = async () => {
+    audioDrawerOpen = false;
+    resetControlsTimeout();
+    await tick();
+    audioToggleEl?.focus();
+  };
 
+  // Пока drawer открыт, стрелки ходят только по списку: глобальная spatial-навигация
+  // считает соседей по геометрии и с середины списка уводит фокус на кнопки плеера.
+  // Back/Esc здесь НЕ обрабатываем: capture-хендлер на window потребляет его раньше
+  // обработчика цели (ветка Back в handleKeyDown), drawer-level ветка недостижима.
+  const onAudioDrawerKeydown = (e: KeyboardEvent) => {
     const step = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
     if (step === 0) {
       if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') e.stopPropagation();
@@ -313,7 +321,7 @@
     e.stopPropagation();
 
     const items = Array.from(
-      audioMenuEl?.querySelectorAll<HTMLButtonElement>('.audio-menu__item') ?? []
+      audioListEl?.querySelectorAll<HTMLButtonElement>('.audio-drawer__item') ?? []
     );
     const current = items.indexOf(document.activeElement as HTMLButtonElement);
     const next = items[Math.min(items.length - 1, Math.max(0, current + step))];
@@ -668,6 +676,15 @@
     controlsTimeout = window.setTimeout(() => {
       if (!isPlaying) return;
       showControls = false;
+      // При открытом drawer безусловно не паркуем фокус на idleEl: D-pad ослепнет
+      // (data-no-spatial), а Back провалится в выход из плеера. Перевод фокуса на активный
+      // пункт — только если фокус ВНЕ drawer'а (триггер, другой контрол, body/idleEl):
+      // если фокус уже на пункте списка, инвариант «drawer открыт ⇒ фокус внутри drawer'а»
+      // уже держится, а перевод телепортировал бы фокус с просматриваемого пункта.
+      if (audioDrawerOpen) {
+        if (!audioListEl?.contains(document.activeElement)) focusActiveAudioItem();
+        return;
+      }
       // Панель уехала — фокус нельзя оставлять на невидимой кнопке
       if (focusInUi()) parkFocus();
     }, 3000);
@@ -730,8 +747,16 @@
     const handleKeyDown = (e: KeyboardEvent) => {
       if (!videoEl) return;
 
-      // Back/Escape при открытой панели — сначала выход из неё, а не из плеера
+      // Back/Escape при открытом drawer — закрыть drawer. Проверка до гейта focusInUi():
+      // фокус может быть на триггере (в .controls) или на idleEl (там focusInUi() false) —
+      // в обоих случаях Back должен закрыть drawer, а не провалиться в history.back().
       if (e.key === 'Escape' || e.keyCode === 461 || e.keyCode === 10009) {
+        if (audioDrawerOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+          void closeAudioDrawer();
+          return;
+        }
         if (!focusInUi()) return;
         e.preventDefault();
         e.stopPropagation();
@@ -1007,36 +1032,19 @@
 
       <div class="controls__group">
         {#if audioTracks.length > 1}
-          <div class="audio-menu">
-            {#if audioMenuOpen}
-              <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-              <ul class="audio-menu__list" bind:this={audioMenuEl} onkeydown={onAudioMenuKeydown}>
-                {#each audioTracks as track (track.index)}
-                  <li>
-                    <button
-                      class="audio-menu__item"
-                      class:audio-menu__item--active={track.index === audioIndex}
-                      onclick={() => selectAudioTrack(track.index)}
-                    >
-                      {audioTrackLabel(track)}
-                    </button>
-                  </li>
-                {/each}
-              </ul>
-            {/if}
-            <button
-              onclick={toggleAudioMenu}
-              bind:this={audioMenuToggleEl}
-              class="btn btn--icon audio-menu__toggle"
-              title="Аудиодорожка"
-              aria-expanded={audioMenuOpen}
-            >
-              <svg class="icon icon--md" fill="currentColor" viewBox="0 -960 960 960">
-                <path d="M280-360q-17 0-28.5-11.5T240-400v-160q0-17 11.5-28.5T280-600h100l114-114q19-19 42.5-8.5T560-686v412q0 26-23.5 36.5T494-246L380-360H280Zm400-120q0 32-14 60t-38 45q-9 5-18.5 0t-9.5-16v-179q0-11 9.5-16t18.5 0q24 18 38 46t14 60Z" />
-              </svg>
-              <span>Аудио {audioIndex + 1}</span>
-            </button>
-          </div>
+          <button
+            onclick={() => (audioDrawerOpen ? closeAudioDrawer() : openAudioDrawer())}
+            bind:this={audioToggleEl}
+            class="btn btn--icon audio-menu__toggle"
+            title="Аудиодорожка"
+            aria-haspopup="dialog"
+            aria-expanded={audioDrawerOpen}
+          >
+            <svg class="icon icon--md" fill="currentColor" viewBox="0 -960 960 960">
+              <path d="M280-360q-17 0-28.5-11.5T240-400v-160q0-17 11.5-28.5T280-600h100l114-114q19-19 42.5-8.5T560-686v412q0 26-23.5 36.5T494-246L380-360H280Zm400-120q0 32-14 60t-38 45q-9 5-18.5 0t-9.5-16v-179q0-11 9.5-16t18.5 0q24 18 38 46t14 60Z" />
+            </svg>
+            <span>Аудио {audioIndex + 1}</span>
+          </button>
         {/if}
 
         <button
@@ -1051,6 +1059,34 @@
       </div>
     </div>
   </div>
+  <!-- Drawer выбора аудиодорожки: отдельный слой внутри .player, не привязан
+       к showControls — живёт открытым во время проигрывания и после выбора дорожки -->
+  {#if audioDrawerOpen}
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+    <div
+      class="audio-drawer surface-glass"
+      role="dialog"
+      aria-label="Звук"
+      tabindex="-1"
+      onclick={(e) => e.stopPropagation()}
+      onkeydown={onAudioDrawerKeydown}
+    >
+      <p class="audio-drawer__title">Звук</p>
+      <ul class="audio-drawer__list" bind:this={audioListEl}>
+        {#each audioTracks as track (track.index)}
+          <li>
+            <button
+              class="audio-drawer__item"
+              class:audio-drawer__item--active={track.index === audioIndex}
+              onclick={() => selectAudioTrack(track.index)}
+            >
+              {audioTrackLabel(track)}
+            </button>
+          </li>
+        {/each}
+      </ul>
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -1185,10 +1221,6 @@
 
   /* ── Выбор аудиодорожки ──────────────────────────────────────── */
 
-  .audio-menu {
-    position: relative;
-  }
-
   /* Кнопка подписана словом: одна иконка динамика читается как громкость, а на
      телевизоре до неё ещё надо доехать пультом — цель должна быть крупной. */
   .audio-menu__toggle {
@@ -1196,21 +1228,47 @@
     font-size: var(--text-lg);
   }
 
-  .audio-menu__list {
+  /* Боковой drawer: диалогоподобный слой поверх кадра (--z-modal), въезжает справа. */
+  .audio-drawer {
     position: absolute;
-    right: 0;
-    bottom: calc(100% + var(--space-2));
-    z-index: var(--z-raised);
-    min-width: 20rem;
-    max-height: 50vh;
+    top: var(--space-4);
+    right: var(--space-4);
+    bottom: var(--space-4);
+    z-index: var(--z-modal);
+    display: flex;
+    flex-direction: column;
+    width: var(--audio-drawer-width);
+    /* Узкий вьюпорт: панель не выезжает за левый край .player */
+    max-width: calc(100% - 2 * var(--space-4));
+    padding: var(--space-4);
+    animation: audio-drawer-in var(--transition-slow);
+  }
+
+  @keyframes audio-drawer-in {
+    from {
+      transform: translateX(100%);
+      opacity: 0;
+    }
+  }
+
+  .audio-drawer__title {
+    margin-bottom: var(--space-3);
+    font-size: var(--text-lg);
+    font-weight: var(--weight-semibold);
+  }
+
+  /* Список занимает остаток высоты drawer'а и скроллится: длинные подписи и
+     5+ дорожек не выводят панель за кадр .player */
+  .audio-drawer__list {
+    flex: 1;
+    min-height: 0;
+    margin: 0;
+    padding: 0;
     overflow-y: auto;
-    padding: var(--space-2);
-    border-radius: var(--radius);
-    background-color: var(--surface-2);
     list-style: none;
   }
 
-  .audio-menu__item {
+  .audio-drawer__item {
     width: 100%;
     padding: var(--space-3) var(--space-4);
     border: 0;
@@ -1222,12 +1280,12 @@
     cursor: pointer;
   }
 
-  .audio-menu__item:hover,
-  .audio-menu__item:focus {
+  .audio-drawer__item:hover,
+  .audio-drawer__item:focus {
     background-color: var(--surface-3);
   }
 
-  .audio-menu__item--active {
+  .audio-drawer__item--active {
     color: var(--accent);
   }
 
