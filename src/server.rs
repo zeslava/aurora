@@ -1,6 +1,7 @@
 use crate::auth::{self, create_token, hash_password, verify_password};
 use crate::config::Config;
 use crate::database::Database;
+use crate::ffmpeg::{POSTER_FRAME_TIMEOUT, PosterFrameJob};
 use crate::metadata::extract_metadata;
 use crate::metrics::SEGMENT_METRICS;
 use crate::models::ContinueWatchingItem;
@@ -1075,13 +1076,16 @@ async fn perform_scan(state: &AppState, job_id: Option<Uuid>) -> Result<u64, Str
         tracing::info!("Сканирование {:?} завершено", media_path);
     }
 
-    // Обложки догружаем в фоне: сетевые запросы не должны задерживать завершение скана
-    if state.tmdb.is_some() {
-        let enrich_state = state.clone();
-        tokio::spawn(async move {
+    // Обложки догружаем в фоне: сетевые запросы не должны задерживать завершение скана.
+    // Кадры-обложки — вторым шагом того же фона: элемент, которого TMDB не нашёл,
+    // получит кадр в этом же прогоне, а не на следующем старте.
+    let enrich_state = state.clone();
+    tokio::spawn(async move {
+        if enrich_state.tmdb.is_some() {
             enrich_tmdb(&enrich_state).await;
-        });
-    }
+        }
+        enrich_poster_frames(&enrich_state).await;
+    });
 
     // Второй хук prewarm (задача 4): после каждого скана прогреваем карты новых файлов.
     // Инлайн в цикл скана НЕ делать — 67 с на файл заблокируют завершение скана.
@@ -1098,6 +1102,7 @@ pub async fn enrich_pending_metadata(state: &AppState) {
     // должны задерживать прогрев карт сегментов, а prewarm не должен ждать TMDB (задача 4).
     spawn_prewarm_hook(state);
     enrich_tmdb(state).await;
+    enrich_poster_frames(state).await;
 }
 
 /// Дозаполняет список аудиодорожек у файлов, попавших в БД до появления колонки.
@@ -1586,6 +1591,100 @@ async fn enrich_season_posters(
     }
 }
 
+/// Точка съёмки кадра-обложки: 5% длительности. Меньше — выше шанс поймать логотип или
+/// чёрный кадр вступления; больше — кадр уезжает в середину сюжета.
+const POSTER_FRAME_AT_PERCENT: u64 = 5;
+
+/// С какой секунды снимать кадр-обложку: [`POSTER_FRAME_AT_PERCENT`] длительности. У коротких
+/// видео и при неизвестной длительности — первый кадр (seek по индексу не даст осмысленной точки).
+fn poster_frame_at(duration: Option<u64>) -> Option<u64> {
+    duration
+        .filter(|d| *d >= 60)
+        .map(|d| d.saturating_mul(POSTER_FRAME_AT_PERCENT) / 100)
+}
+
+/// Обложка кадром из самого видео для элементов, которых TMDB не нашёл (или когда ключа нет).
+/// Запускается после enrich_tmdb: элементам, которым TMDB ещё может достать настоящий постер,
+/// кадр не ставим. Элементы с уже готовой обложкой запрос не выбирает вовсе.
+async fn enrich_poster_frames(state: &AppState) -> u64 {
+    if !crate::ffmpeg::is_ffmpeg_available() {
+        return 0;
+    }
+
+    let items = match state
+        .db
+        .get_items_needing_poster_frame(state.tmdb.is_some())
+        .await
+    {
+        Ok(items) => items,
+        Err(e) => {
+            tracing::warn!("Не удалось получить очередь кадров-обложек: {}", e);
+            return 0;
+        }
+    };
+
+    let images_dir = state.config.cache_dir.join("images");
+    if let Err(e) = tokio::fs::create_dir_all(&images_dir).await {
+        tracing::warn!("Не удалось создать каталог обложек {:?}: {}", images_dir, e);
+        return 0;
+    }
+    let mut made = 0u64;
+
+    for (id, file_path, duration) in items {
+        // Тот же каталог и тот же префикс имени, что у TMDB-постера: `<id>-poster.jpg`
+        let file_name = format!("{id}-poster.jpg");
+        let output = images_dir.join(&file_name);
+
+        let job = PosterFrameJob {
+            input: &file_path,
+            at_seconds: poster_frame_at(duration),
+            output: &output,
+        };
+        let mut cmd = crate::ffmpeg::command(job.to_args());
+        cmd.kill_on_drop(true);
+
+        match tokio::time::timeout(POSTER_FRAME_TIMEOUT, cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() => {}
+            Ok(Ok(out)) => {
+                tracing::warn!(
+                    "Кадр-обложка для {:?} не вышел: {}",
+                    file_path,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+                continue;
+            }
+            Ok(Err(e)) => {
+                tracing::warn!("Не удалось запустить ffmpeg для {:?}: {}", file_path, e);
+                continue;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "ffmpeg не уложился в лимит кадра-обложки для {:?}",
+                    file_path
+                );
+                continue;
+            }
+        }
+
+        match state.db.set_poster_file(&id, &file_name).await {
+            Ok(true) => made += 1,
+            // TMDB успел поставить настоящий постер раньше — кадр не нужен
+            Ok(false) => {
+                let _ = tokio::fs::remove_file(&output).await;
+            }
+            Err(e) => {
+                tracing::warn!("Не удалось записать кадр-обложку для {}: {}", id, e);
+                let _ = tokio::fs::remove_file(&output).await;
+            }
+        }
+    }
+
+    if made > 0 {
+        tracing::info!("Обложки кадром из видео: снято — {}", made);
+    }
+    made
+}
+
 /// Отдаёт закэшированную обложку с диска
 async fn serve_cached_image(
     state: &AppState,
@@ -1607,9 +1706,8 @@ async fn serve_cached_image(
 
 /// Читает файл из кэша изображений и заворачивает в ответ
 async fn image_response(state: &AppState, file_name: &str) -> Result<Response<Body>, StatusCode> {
-    let tmdb = state.tmdb.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-
-    let path = tmdb.images_dir().join(file_name);
+    // Каталог общий у TMDB-картинок и кадров-обложек; от TMDB-клиента он не зависит
+    let path = state.config.cache_dir.join("images").join(file_name);
     let bytes = tokio::fs::read(&path)
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;

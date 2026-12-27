@@ -606,6 +606,40 @@ impl CopySegment<'_> {
     }
 }
 
+/// Лимит на один прогон [`PosterFrameJob`]: кадры нужны в фоне, висящий ffmpeg не нужен.
+pub const POSTER_FRAME_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Кадр-обложка: один JPEG из видео для элементов, которых TMDB не нашёл.
+///
+/// `-ss` до `-i` — seek по индексу контейнера, дешёвый даже на длинных файлах; без `-ss`
+/// берётся первый кадр (длительность файла может быть неизвестна). Масштаб — как у TMDB-
+/// постеров (`w500`), чтобы обложки вели себя одинаково и в сетке, и на странице деталей.
+pub struct PosterFrameJob<'a> {
+    pub input: &'a Path,
+    /// В какой секунде снять кадр; None — первый кадр (seek не ставим).
+    pub at_seconds: Option<u64>,
+    pub output: &'a Path,
+}
+
+impl PosterFrameJob<'_> {
+    pub fn to_args(&self) -> Vec<OsString> {
+        let mut args = base_args();
+        if let Some(secs) = self.at_seconds {
+            push(&mut args, "-ss", secs.to_string());
+        }
+        push(&mut args, "-i", self.input);
+        push(&mut args, "-vf", "scale=500:-2");
+        // Молча перезаписать существующий файл: без `-y` ffmpeg при `-nostdin`
+        // споткнулся бы на вопросе о перезаписи.
+        args.push(OsString::from("-y"));
+        push(&mut args, "-frames:v", "1");
+        // Качество mjpeg: меньшее число — лучше; 4 для обложки визуально достаточно.
+        push(&mut args, "-q:v", "4");
+        args.push(self.output.as_os_str().to_os_string());
+        args
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,6 +727,42 @@ mod tests {
         // `-ss 0` выкидывает видео из copy-сегмента целиком — нулевого seek быть не должно.
         assert!(!args.iter().any(|a| a == "-ss"), "{args:?}");
         assert_eq!(args[index_of(&args, "-t") + 1], "6.000000");
+    }
+
+    #[test]
+    fn poster_frame_seeks_before_input_and_takes_single_frame() {
+        let args = strs(
+            &PosterFrameJob {
+                input: Path::new("/m/f.mkv"),
+                at_seconds: Some(600),
+                output: Path::new("/cache/images/abc-poster.jpg"),
+            }
+            .to_args(),
+        );
+        // Seek до -i: быстрый seek по индексу, без декодирования с начала файла.
+        assert!(index_of(&args, "-ss") < index_of(&args, "-i"), "{args:?}");
+        assert_eq!(args[index_of(&args, "-ss") + 1], "600");
+        assert_eq!(args[index_of(&args, "-frames:v") + 1], "1");
+        // -y обязателен: при -nostdin ffmpeg не может спросить про перезапись.
+        assert!(args.iter().any(|a| a == "-y"), "{args:?}");
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("/cache/images/abc-poster.jpg")
+        );
+    }
+
+    #[test]
+    fn poster_frame_without_seek_takes_first_frame() {
+        let args = strs(
+            &PosterFrameJob {
+                input: Path::new("/m/f.mkv"),
+                at_seconds: None,
+                output: Path::new("/cache/images/abc-poster.jpg"),
+            }
+            .to_args(),
+        );
+        assert!(!args.iter().any(|a| a == "-ss"), "{args:?}");
+        assert_eq!(args[index_of(&args, "-frames:v") + 1], "1");
     }
 
     /// Порядок значим: -vf относится к декодированному входу и обязан стоять до -c:v,

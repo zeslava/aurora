@@ -846,6 +846,44 @@ impl Database {
             .collect())
     }
 
+    /// Элементы без обложки, которым её можно снять кадром из видео: TMDB их уже отработал
+    /// (или ключа нет вовсе — тогда `require_tmdb_synced` выключен). У сериала своего файла нет,
+    /// для кадра берётся файл первого эпизода. Возвращает (id, file_path, duration в секундах).
+    pub async fn get_items_needing_poster_frame(
+        &self,
+        require_tmdb_synced: bool,
+    ) -> Result<Vec<(String, PathBuf, Option<u64>)>> {
+        let synced_filter = if require_tmdb_synced {
+            "AND mi.tmdb_synced_at IS NOT NULL"
+        } else {
+            ""
+        };
+        let rows = sqlx::query(&format!(
+            "SELECT mi.id, mf.file_path, mf.duration
+             FROM media_items mi
+             JOIN media_files mf ON mf.id = COALESCE(
+                 mi.file_id,
+                 (SELECT e.file_id FROM episodes e
+                  WHERE e.series_id = mi.id
+                  ORDER BY e.season_number, e.episode_number LIMIT 1)
+             )
+             WHERE mi.poster_file IS NULL {synced_filter}"
+        ))
+        .fetch_all(&self.pool)
+        .await
+        .context("Не удалось получить элементы без обложки")?;
+
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let id = row.get::<String, _>(0);
+                let file_path = PathBuf::from(row.get::<String, _>(1));
+                let duration = row.get::<Option<i64>, _>(2).map(|d| d as u64);
+                Some((id, file_path, duration))
+            })
+            .collect())
+    }
+
     /// Файлы, у которых `field_order` ещё не определён. NULL здесь означает «не пробовали»,
     /// а не «прогрессивный»: ffprobe для прогрессива возвращает "progressive", и это значение
     /// мы и пишем — иначе бэкфилл гонял бы ffprobe по одним и тем же файлам каждый старт.
@@ -1032,6 +1070,21 @@ impl Database {
             .context("Не удалось получить файл обложки")?;
 
         Ok(row.and_then(|r| r.get::<Option<String>, _>(0)))
+    }
+
+    /// Записывает файл обложки элементу. `false`, если обложка уже стояла: параллельный
+    /// проход TMDB мог поставить настоящую раньше — тогда кадр не нужен.
+    pub async fn set_poster_file(&self, id: &str, poster_file: &str) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE media_items SET poster_file = ? WHERE id = ? AND poster_file IS NULL",
+        )
+        .bind(poster_file)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .context("Не удалось записать файл обложки")?;
+
+        Ok(result.rows_affected() > 0)
     }
 
     /// Задаёт (или снимает, если `None`) пользовательское название.
