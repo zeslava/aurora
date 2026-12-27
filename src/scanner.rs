@@ -430,6 +430,16 @@ fn release_tags_pattern() -> &'static Regex {
     &RELEASE_TAGS
 }
 
+/// Слова изданий и форматов после года («Theatrical Cut», «Extended Cut»,
+/// «35mm», «Remastered»): это метки версии релиза, а не часть названия.
+/// Синонимы к release_tags: год с таким хвостом — год релиза, хвост — мусор.
+fn edition_suffix_pattern() -> &'static Regex {
+    static EDITION_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:theatrical|extended|final|director|remaster|remastered|restored|restoration|anniversary|collector|collectors|special|edition|imax|dci|reappraised|definitive|cut|cuts|35mm|70mm|95mm)(?:[\s\[\](){}-]+(?:theatrical|extended|final|director|remaster|remastered|restored|restoration|anniversary|collector|collectors|special|edition|imax|dci|reappraised|definitive|cut|cuts|35mm|70mm|95mm))*[\s\[\](){}-]*$").unwrap()
+    });
+    &EDITION_SUFFIX
+}
+
 fn release_cut(title: &str) -> Option<usize> {
     let strong = noise_pattern().find(title).map(|m| m.start());
     let bracket = bracket_pattern()
@@ -496,8 +506,9 @@ fn release_year(
             let suffix = prefix[m.end()..].trim();
             let tags = release_tags_pattern().is_match(suffix);
             let part = PART_SUFFIX.is_match(suffix);
-            let context = release_style || technical_cut.is_some() || tags || part;
-            (context && (suffix.is_empty() || tags || part)).then_some((m.start(), year))
+            let edition = edition_suffix_pattern().is_match(suffix);
+            let context = release_style || technical_cut.is_some() || tags || part || edition;
+            (context && (suffix.is_empty() || tags || part || edition)).then_some((m.start(), year))
         })
 }
 
@@ -833,6 +844,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn edition_suffix_after_year_is_release_junk() {
+        for input in [
+            "Terminator 2 Judgment Day 1991 Theatrical Cut 35mm",
+            "Terminator.2.Judgment.Day.1991.Theatrical.Cut.35mm",
+            "Terminator_2_Judgment_Day_1991_Theatrical_Cut_35mm",
+            "Blade Runner 1982 Extended Cut",
+            "Alien 1979 Theatrical Cut 35mm",
+        ] {
+            let expected = match input {
+                "Blade Runner 1982 Extended Cut" => ("Blade Runner", Some(1982)),
+                "Alien 1979 Theatrical Cut 35mm" => ("Alien", Some(1979)),
+                _ => ("Terminator 2 Judgment Day", Some(1991)),
+            };
+            assert_eq!(
+                parse_movie_filename(input),
+                (expected.0.to_string(), expected.1),
+                "{input}"
+            );
+        }
+        // Хвост не из меток изданий — год остаётся частью названия
+        assert_eq!(
+            parse_movie_filename("Blade Runner 2049"),
+            ("Blade Runner 2049".to_string(), None)
+        );
+    }
     #[test]
     fn ambiguous_tags_need_release_context() {
         for title in [
