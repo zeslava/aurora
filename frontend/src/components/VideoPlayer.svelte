@@ -1098,6 +1098,22 @@
        горизонтальное переполнение страницы, вебвью сдвигает вьюпорт (плеер
        дёргается при открытии панели) */
     overflow: hidden;
+    /* UI плеера в 1.5 раза крупнее — просмотр с дивана. Переопределяем стандартные
+       имена токенов в scope .player: все descendents (включая общие классы .btn
+       и оверлей из Watch) автоматически берут увеличенные значения. */
+    --space-1: var(--player-space-1);
+    --space-2: var(--player-space-2);
+    --space-3: var(--player-space-3);
+    --space-4: var(--player-space-4);
+    --space-5: var(--player-space-5);
+    --space-6: var(--player-space-6);
+    --text-sm: var(--player-text-sm);
+    --text-base: var(--player-text-base);
+    --text-lg: var(--player-text-lg);
+    --text-xl: var(--player-text-xl);
+    --radius: var(--player-radius);
+    --radius-lg: var(--player-radius-lg);
+    --audio-drawer-width: var(--player-audio-drawer-width);
   }
 
   .player__video {
@@ -1147,7 +1163,9 @@
   .next-ep {
     position: absolute;
     right: var(--space-6);
-    bottom: 7rem;
+    /* Контролы стали выше в 1.5 раза — оверлей «Следующий эпизод» уезжает выше,
+       чтобы не наезжать на панель управления */
+    bottom: calc(7rem * var(--player-scale));
     z-index: var(--z-raised);
   }
 
@@ -1299,18 +1317,18 @@
   }
 
   .icon {
-    width: 1.25rem;
-    height: 1.25rem;
+    width: calc(1.25rem * var(--player-scale));
+    height: calc(1.25rem * var(--player-scale));
   }
 
   .icon--md {
-    width: 1.5rem;
-    height: 1.5rem;
+    width: calc(1.5rem * var(--player-scale));
+    height: calc(1.5rem * var(--player-scale));
   }
 
   .icon--lg {
-    width: 2rem;
-    height: 2rem;
+    width: calc(2rem * var(--player-scale));
+    height: calc(2rem * var(--player-scale));
   }
 
   /* ── Ползунки: перемотка и громкость ─────────────────────────── */
@@ -1325,7 +1343,7 @@
 
   .range--seek {
     width: 100%;
-    height: 8px;
+    height: calc(8px * var(--player-scale));
     /* --played задаётся инлайново из currentTime */
     background-image: linear-gradient(
       to right,
@@ -1339,15 +1357,15 @@
   .range::-webkit-slider-thumb {
     appearance: none;
     -webkit-appearance: none;
-    width: 14px;
-    height: 14px;
+    width: calc(14px * var(--player-scale));
+    height: calc(14px * var(--player-scale));
     border-radius: var(--radius-full);
     background-color: var(--text);
   }
 
   .range::-moz-range-thumb {
-    width: 14px;
-    height: 14px;
+    width: calc(14px * var(--player-scale));
+    height: calc(14px * var(--player-scale));
     border: none;
     border-radius: var(--radius-full);
     background-color: var(--text);
