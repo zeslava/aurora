@@ -174,20 +174,23 @@ impl TmdbClient {
         // Чужой тип с годом идёт раньше поиска без года, потому что тип угадан по
         // пути и врёт чаще, чем год: «The Shining 1997» в директории с фильмами —
         // мини-сериал, а поиск по фильмам без года найдёт «Сияние» 1980-го.
+        //
+        // Кандидат принимается только при совпадении названия — точном или по
+        // транслитерации (имя файла «Za.bortom.2018» даёт запрос «Za bortom», а TMDB
+        // не матчит транслит с русским названием): чужой постер и описание хуже
+        // отсутствия метаданных — на экране останется просканированное название, а
+        // пользователь задаст верное через custom_title, и обогащение повторится.
+        // Без этого фильтра запрос «Za bortom» без года схватил «За облаками»
+        // (Beyond the Clouds, 1995) вместо «За бортом» (Overboard, 2018).
         if let Some(year) = year {
             if let Some(found) = self
-                .search_typed(media_type, &query, Some(year), year, false)
+                .search_typed(media_type, &query, Some(year), year)
                 .await?
             {
                 return Ok(Some(found));
             }
             tokio::time::sleep(REQUEST_DELAY).await;
-            // Чужой тип принимаем только при точном совпадении названия: иначе
-            // сюда попадёт первый попавшийся сериал того же года.
-            if let Some(found) = self
-                .search_typed(&other, &query, Some(year), year, true)
-                .await?
-            {
+            if let Some(found) = self.search_typed(&other, &query, Some(year), year).await? {
                 return Ok(Some(found));
             }
             tokio::time::sleep(REQUEST_DELAY).await;
@@ -195,8 +198,7 @@ impl TmdbClient {
 
         // Год из имени файла часто врёт — последняя попытка идёт без фильтра,
         // но год всё ещё участвует в ранжировании кандидатов
-        self.search_typed(media_type, &query, None, year, false)
-            .await
+        self.search_typed(media_type, &query, None, year).await
     }
 
     /// Один запрос поиска по конкретному типу. `filter_year` сужает выдачу на
@@ -207,7 +209,6 @@ impl TmdbClient {
         query: &str,
         filter_year: Option<u32>,
         rank_year: impl Into<Option<u32>>,
-        require_title_match: bool,
     ) -> Result<Option<TmdbMatch>> {
         let rank_year = rank_year.into();
         let (endpoint, year_param) = match media_type {
@@ -242,8 +243,17 @@ impl TmdbClient {
             .await
             .context("Не удалось разобрать ответ TMDB")?;
 
-        let best = pick_best(body.results, query, rank_year)
-            .filter(|r| !require_title_match || matches_title(r, query));
+        // Сначала отбрасываем кандидатов без совпадения названия, потом выбираем
+        // лучший из оставшихся: обратный порядок пропустил бы мусор, у которого
+        // случайное совпало по году, но не по названию, а популярность выше.
+        let best = pick_best(
+            body.results
+                .into_iter()
+                .filter(|r| matches_title(r, query))
+                .collect(),
+            query,
+            rank_year,
+        );
 
         Ok(best.map(|r| r.into_match(media_type.clone())))
     }
@@ -358,10 +368,21 @@ fn pick_best(results: Vec<SearchResult>, query: &str, year: Option<u32>) -> Opti
         })
 }
 
-/// Совпало ли название кандидата с запросом (оригинальное или локализованное)
+/// Совпало ли название кандидата с запросом (оригинальное или локализованное).
+/// Сравнивается и посимвольно, и после транслитерации кириллицы: запрос из
+/// транслитерированного имени файла («Za bortom») должен находить русский
+/// заголовок («За бортом»), а TMDB сам транслит в поиске не учитывает.
 fn matches_title(r: &SearchResult, query: &str) -> bool {
-    r.original_title.as_deref().is_some_and(|t| same(t, query))
-        || r.title.as_deref().is_some_and(|t| same(t, query))
+    title_matches(r.original_title.as_deref(), query) || title_matches(r.title.as_deref(), query)
+}
+
+fn title_matches(title: Option<&str>, query: &str) -> bool {
+    title.is_some_and(|t| title_same(t, query))
+}
+
+/// Совпадение названий с учётом транслитерации: «За бортом» == «Za bortom»
+fn title_same(title: &str, query: &str) -> bool {
+    same(title, query) || same(&translit(title), &translit(query))
 }
 
 /// Ключ сортировки кандидата: (счёт совпадений, популярность).
@@ -374,9 +395,9 @@ fn rank(r: &SearchResult, query: &str, year: Option<u32>) -> (i32, f64) {
     // Баллы не суммируются: иначе кандидат, у которого оба названия английские,
     // обгоняет тот же фильм с русским прокатным названием («Boiling Point» /
     // «Точка кипения») только потому, что локализации у него нет.
-    if r.original_title.as_deref().is_some_and(|t| same(t, query)) {
+    if title_matches(r.original_title.as_deref(), query) {
         score += 3;
-    } else if r.title.as_deref().is_some_and(|t| same(t, query)) {
+    } else if title_matches(r.title.as_deref(), query) {
         score += 2;
     }
     // Запрос кириллицей → скорее всего ищем то, что снято на русском
@@ -408,6 +429,57 @@ fn same(a: &str, b: &str) -> bool {
 
 fn is_cyrillic(s: &str) -> bool {
     s.chars().any(|c| matches!(c, '\u{0400}'..='\u{04FF}'))
+}
+
+/// Транслитерирует кириллицу в латиницу для сравнения названий. Схема —
+/// самая распространённая в файловых именах: х→x, ц→ts, ч→ch, ш→sh, щ→shch,
+/// ю→yu, я→ya, й/ы→y, Ё→e, Ъ/Ь — в пустую. Прочие символы проходят как есть,
+/// регистр не важен (сравнение и так без учёта регистра).
+fn translit(s: &str) -> String {
+    const MAP: &[(&str, &str)] = &[
+        ("щ", "shch"),
+        ("ж", "zh"),
+        ("х", "x"),
+        ("ц", "ts"),
+        ("ч", "ch"),
+        ("ш", "sh"),
+        ("ю", "yu"),
+        ("я", "ya"),
+        ("ё", "e"),
+        ("й", "y"),
+        ("ъ", ""),
+        ("ы", "y"),
+        ("ь", ""),
+        ("э", "e"),
+        ("а", "a"),
+        ("б", "b"),
+        ("в", "v"),
+        ("г", "g"),
+        ("д", "d"),
+        ("е", "e"),
+        ("з", "z"),
+        ("и", "i"),
+        ("к", "k"),
+        ("л", "l"),
+        ("м", "m"),
+        ("н", "n"),
+        ("о", "o"),
+        ("п", "p"),
+        ("р", "r"),
+        ("с", "s"),
+        ("т", "t"),
+        ("у", "u"),
+        ("ф", "f"),
+    ];
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let lower = c.to_lowercase().collect::<String>();
+        match MAP.iter().find(|(ru, _)| *ru == lower) {
+            Some((_, lat)) => out.push_str(lat),
+            None => out.push_str(&lower),
+        }
+    }
+    out
 }
 
 /// Приводит название из имени файла к поисковому запросу: убирает мусор релиза,
@@ -703,5 +775,38 @@ mod tests {
         assert!(same("Брат-2", "брат 2"));
         assert!(same("The Matrix", "the matrix"));
         assert!(!same("Матрица", "Матрица времени"));
+    }
+
+    #[test]
+    fn translit_maps_cyrillic_to_common_latin() {
+        assert_eq!(translit("За бортом"), "za bortom");
+        assert_eq!(translit("Щелкунчик"), "shchelkunchik");
+        assert_eq!(translit("Ёжик"), "ezhik");
+        assert_eq!(translit("Подпольная империя"), "podpolnaya imperiya");
+        assert_eq!(translit("The Matrix"), "the matrix");
+    }
+
+    /// Реальный кейс: файл «Za.bortom.2018» → запрос «Za bortom» латиницей.
+    /// TMDB не матчит транслит с русским названием, а fallback-поиск без года
+    /// раньше принял «За облаками» (Beyond the Clouds, 1995) вместо
+    /// «За бортом» (Overboard, 2018). Теперь совпадение по транслитерации
+    /// даёт «За бортом», а «За облаками» отсеивается.
+    #[test]
+    fn transliterated_query_matches_russian_title_and_rejects_lookalike() {
+        let results = candidates(
+            r#"{"results":[
+                {"id":33517,"title":"За облаками","original_title":"Al di là delle nuvole",
+                 "original_language":"fr","popularity":3.0,"release_date":"1995-01-01"},
+                {"id":454619,"title":"За бортом","original_title":"Overboard",
+                 "original_language":"en","popularity":8.0,"release_date":"2018-04-25"}
+            ]}"#,
+        );
+        let best = pick_best(results, "Za bortom", Some(2018));
+        let id = best.as_ref().map(|r| r.id);
+        assert!(
+            best.is_some_and(|r| matches_title(&r, "Za bortom")),
+            "победитель обязан совпадать с запросом по названию (в т.ч. транслитом)"
+        );
+        assert_eq!(id, Some(454619));
     }
 }
