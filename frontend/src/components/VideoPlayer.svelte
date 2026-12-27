@@ -287,15 +287,18 @@
 
   // На ТВ drawer открывается «с текущей дорожки»: без явного фокуса D-pad начинает
   // ходить от триггера, и первое нажатие вниз прыгает в середину списка.
-  const focusActiveAudioItem = () => {
+  const focusActiveAudioItem = (preventScroll = false) => {
     const active = audioListEl?.querySelector<HTMLButtonElement>('.audio-drawer__item--active');
-    (active ?? audioListEl?.querySelector<HTMLButtonElement>('.audio-drawer__item'))?.focus();
+    (active ?? audioListEl?.querySelector<HTMLButtonElement>('.audio-drawer__item'))?.focus({ preventScroll });
   };
 
   const openAudioDrawer = async () => {
     openAudioDrawerState();
     await tick();
-    focusActiveAudioItem();
+    // preventScroll: в момент фокуса панель ещё за правым краем (въезжает 300 мс),
+    // и scroll-into-view от фокуса сдвигал бы вьюпорт/контейнер — весь плеер
+    // дёргался бы при открытии. Навигация по списку — собственное up/down.
+    focusActiveAudioItem(true);
   };
 
   // Закрытие: сначала ре-показать контролы и сбросить таймер автоскрытия, дать DOM
