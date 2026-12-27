@@ -170,27 +170,61 @@ impl TmdbClient {
             MediaType::TvSeries => MediaType::Movie,
         };
 
-        // Порядок попыток: свой тип с годом → чужой тип с годом → свой тип без года.
-        // Чужой тип с годом идёт раньше поиска без года, потому что тип угадан по
-        // пути и врёт чаще, чем год: «The Shining 1997» в директории с фильмами —
-        // мини-сериал, а поиск по фильмам без года найдёт «Сияние» 1980-го.
-        //
-        // Кандидат принимается только при совпадении названия — точном или по
-        // транслитерации (имя файла «Za.bortom.2018» даёт запрос «Za bortom», а TMDB
-        // не матчит транслит с русским названием): чужой постер и описание хуже
-        // отсутствия метаданных — на экране останется просканированное название, а
-        // пользователь задаст верное через custom_title, и обогащение повторится.
-        // Без этого фильтра запрос «Za bortom» без года схватил «За облаками»
-        // (Beyond the Clouds, 1995) вместо «За бортом» (Overboard, 2018).
+        if let Some(found) = self
+            .search_attempts(media_type, &other, &query, year)
+            .await?
+        {
+            return Ok(Some(found));
+        }
+
+        // Fallback для транслитерированных имён: «Za.bortom.2018» даёт запрос
+        // «Za bortom», а TMDB в поиске не матчит транслит с русским названием —
+        // правильного фильма в выдаче просто нет. Если предпочтительная локаль
+        // русская (кириллица), повторяем попытки с запросом, обратным
+        // транслитерации: «Za bortom» → «за бортом» находит «За бортом» (2018).
+        if !is_cyrillic(&query) && self.language.starts_with("ru") {
+            let cyrillic = detranslit(&query);
+            if !cyrillic.is_empty() && cyrillic != query {
+                if let Some(found) = self
+                    .search_attempts(media_type, &other, &cyrillic, year)
+                    .await?
+                {
+                    return Ok(Some(found));
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Порядок попыток: свой тип с годом → чужой тип с годом → свой тип без года.
+    /// Чужой тип с годом идёт раньше поиска без года, потому что тип угадан по
+    /// пути и врёт чаще, чем год: «The Shining 1997» в директории с фильмами —
+    /// мини-сериал, а поиск по фильмам без года найдёт «Сияние» 1980-го.
+    ///
+    /// Кандидат принимается только при совпадении названия — точном или по
+    /// транслитерации (имя файла «Za.bortom.2018» даёт запрос «Za bortom», а TMDB
+    /// не матчит транслит с русским названием): чужой постер и описание хуже
+    /// отсутствия метаданных — на экране останется просканированное название, а
+    /// пользователь задаст верное через custom_title, и обогащение повторится.
+    /// Без этого фильтра запрос «Za bortom» без года схватил «За облаками»
+    /// (Beyond the Clouds, 1995) вместо «За бортом» (Overboard, 2018).
+    async fn search_attempts(
+        &self,
+        media_type: &MediaType,
+        other: &MediaType,
+        query: &str,
+        year: Option<u32>,
+    ) -> Result<Option<TmdbMatch>> {
         if let Some(year) = year {
             if let Some(found) = self
-                .search_typed(media_type, &query, Some(year), year)
+                .search_typed(media_type, query, Some(year), year)
                 .await?
             {
                 return Ok(Some(found));
             }
             tokio::time::sleep(REQUEST_DELAY).await;
-            if let Some(found) = self.search_typed(&other, &query, Some(year), year).await? {
+            if let Some(found) = self.search_typed(other, query, Some(year), year).await? {
                 return Ok(Some(found));
             }
             tokio::time::sleep(REQUEST_DELAY).await;
@@ -198,7 +232,7 @@ impl TmdbClient {
 
         // Год из имени файла часто врёт — последняя попытка идёт без фильтра,
         // но год всё ещё участвует в ранжировании кандидатов
-        self.search_typed(media_type, &query, None, year).await
+        self.search_typed(media_type, query, None, year).await
     }
 
     /// Один запрос поиска по конкретному типу. `filter_year` сужает выдачу на
@@ -477,6 +511,74 @@ fn translit(s: &str) -> String {
         match MAP.iter().find(|(ru, _)| *ru == lower) {
             Some((_, lat)) => out.push_str(lat),
             None => out.push_str(&lower),
+        }
+    }
+    out
+}
+
+/// Обратная транслитерация: латиница → кириллица. Используется как fallback
+/// поиска, когда имя файла — транслитерация русского названия («Za bortom» →
+/// «за бортом»), а TMDB по транслиту не ищет. Многосимвольные сочетания
+/// (shch, zh, ts, ch, sh, yu, ya, yo, kh) матчатся раньше одиночных букв.
+/// Омонимы (e → е/э, y → и/й, h → х) раскрываются в самый частый вариант:
+/// поиск у TMDB нечёткий, а guard совпадения названия всё ещё отсеет мусор.
+fn detranslit(s: &str) -> String {
+    const DIGRAPHS: &[(&str, &str)] = &[
+        ("shch", "щ"),
+        ("zh", "ж"),
+        ("ts", "ц"),
+        ("ch", "ч"),
+        ("sh", "ш"),
+        ("yu", "ю"),
+        ("ya", "я"),
+        ("yo", "ё"),
+        ("kh", "х"),
+    ];
+    const SINGLES: &[(char, &str)] = &[
+        ('a', "а"),
+        ('b', "б"),
+        ('v', "в"),
+        ('g', "г"),
+        ('d', "д"),
+        ('e', "е"),
+        ('z', "з"),
+        ('i', "и"),
+        ('k', "к"),
+        ('l', "л"),
+        ('m', "м"),
+        ('n', "н"),
+        ('o', "о"),
+        ('p', "п"),
+        ('r', "р"),
+        ('s', "с"),
+        ('t', "т"),
+        ('u', "у"),
+        ('f', "ф"),
+        ('h', "х"),
+        ('y', "и"),
+    ];
+
+    let lower = s.to_lowercase();
+    let mut out = String::with_capacity(s.len());
+    let mut rest = lower.as_str();
+    while !rest.is_empty() {
+        // Сначала многосимвольные сочетания: shch длиннее sh и s
+        match DIGRAPHS
+            .iter()
+            .find_map(|(lat, cyr)| rest.strip_prefix(lat).map(|tail| (*cyr, tail)))
+        {
+            Some((cyr, tail)) => {
+                out.push_str(cyr);
+                rest = tail;
+            }
+            None => {
+                let c = rest.chars().next().expect("rest не пуст");
+                match SINGLES.iter().find(|(ch, _)| *ch == c) {
+                    Some((_, cyr)) => out.push_str(cyr),
+                    None => out.push(c),
+                }
+                rest = &rest[c.len_utf8()..];
+            }
         }
     }
     out
@@ -784,6 +886,61 @@ mod tests {
         assert_eq!(translit("Ёжик"), "ezhik");
         assert_eq!(translit("Подпольная империя"), "podpolnaya imperiya");
         assert_eq!(translit("The Matrix"), "the matrix");
+    }
+
+    #[test]
+    fn detranslit_maps_latin_back_to_cyrillic() {
+        assert_eq!(detranslit("za bortom"), "за бортом");
+        assert_eq!(detranslit("shchelkunchik"), "щелкунчик");
+        assert_eq!(detranslit("ezhik"), "ежик");
+        assert_eq!(detranslit("imperiya"), "империя");
+        assert_eq!(detranslit("zerkalo"), "зеркало");
+        // Мягкий знак в прямой транслитерации теряется — обратная не restores
+        // его, это известное ограничение схемы (ъ/ь → пустая строка)
+        assert_eq!(detranslit("podpolnaya"), "подполная");
+        // Многосимвольные сочетания не распадаются на одиночные буквы
+        assert_eq!(detranslit("cherez"), "через");
+        assert_eq!(detranslit("zhenshchina"), "женщина");
+        // Не-буквы проходят как есть
+        assert_eq!(detranslit("za 2018!"), "за 2018!");
+    }
+
+    /// Реальный кейс: TMDB не ищет по транслиту — запрос «Za bortom» не
+    /// возвращает «За бортом» (454619) вообще. Fallback транслитерирует запрос
+    /// обратно в кириллицу, и поиск уже находит фильм; guard совпадения названия
+    /// по-прежнему отсеивает «За облаками» (33517).
+    #[test]
+    fn detranslit_fallback_query_finds_russian_title() {
+        // Выдача по запросу «за бортом» (кириллица): правильный фильм есть
+        let results = candidates(
+            r#"{"results":[
+                {"id":454619,"title":"За бортом","original_title":"Overboard",
+                 "original_language":"en","popularity":8.0,"release_date":"2018-04-13"}
+            ]}"#,
+        );
+        let query = detranslit("Za bortom");
+        assert_eq!(query, "за бортом");
+        let best = pick_best(results, &query, Some(2018));
+        assert!(
+            best.as_ref().is_some_and(|r| matches_title(r, &query)),
+            "победитель обязан совпадать с кириллическим запросом"
+        );
+        assert_eq!(best.map(|r| r.id), Some(454619));
+
+        // А выдача по исходному латинскому запросу правильного фильма не содержит —
+        // без fallback «За бортом» не нашлось бы. Фильтрация по совпадению
+        // названия (guard) происходит в search_typed до pick_best
+        let latin_results = candidates(
+            r#"{"results":[
+                {"id":33517,"title":"За облаками","original_title":"Al di là delle nuvole",
+                 "original_language":"fr","popularity":3.0,"release_date":"1995-01-01"}
+            ]}"#,
+        );
+        let filtered: Vec<_> = latin_results
+            .into_iter()
+            .filter(|r| matches_title(r, "Za bortom"))
+            .collect();
+        assert!(pick_best(filtered, "Za bortom", Some(2018)).is_none());
     }
 
     /// Реальный кейс: файл «Za.bortom.2018» → запрос «Za bortom» латиницей.
