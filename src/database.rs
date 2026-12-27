@@ -846,9 +846,10 @@ impl Database {
             .collect())
     }
 
-    /// Элементы без обложки, которым её можно снять кадром из видео: TMDB их уже отработал
-    /// (или ключа нет вовсе — тогда `require_tmdb_synced` выключен). У сериала своего файла нет,
-    /// для кадра берётся файл первого эпизода. Возвращает (id, file_path, duration в секундах).
+    /// Элементы без обложки (`poster_file` или `backdrop_file`; NULL означает, что картинки
+    /// нет), которым их можно снять кадром из видео: TMDB их уже отработал (или ключа нет
+    /// вовсе — тогда `require_tmdb_synced` выключен). У сериала своего файла нет, для кадра
+    /// берётся файл первого эпизода. Возвращает (id, file_path, duration в секундах).
     pub async fn get_items_needing_poster_frame(
         &self,
         require_tmdb_synced: bool,
@@ -867,7 +868,7 @@ impl Database {
                   WHERE e.series_id = mi.id
                   ORDER BY e.season_number, e.episode_number LIMIT 1)
              )
-             WHERE mi.poster_file IS NULL {synced_filter}"
+             WHERE (mi.poster_file IS NULL OR mi.backdrop_file IS NULL) {synced_filter}"
         ))
         .fetch_all(&self.pool)
         .await
@@ -1072,13 +1073,19 @@ impl Database {
         Ok(row.and_then(|r| r.get::<Option<String>, _>(0)))
     }
 
-    /// Записывает файл обложки элементу. `false`, если обложка уже стояла: параллельный
-    /// проход TMDB мог поставить настоящую раньше — тогда кадр не нужен.
-    pub async fn set_poster_file(&self, id: &str, poster_file: &str) -> Result<bool> {
-        let result = sqlx::query(
-            "UPDATE media_items SET poster_file = ? WHERE id = ? AND poster_file IS NULL",
-        )
-        .bind(poster_file)
+    /// Записывает файл обложки элементу (`kind` — "poster" или "backdrop"). `false`, если
+    /// поле уже было заполнено: параллельный проход TMDB мог поставить настоящую картинку
+    /// раньше — тогда кадр не нужен.
+    pub async fn set_image_file(&self, id: &str, kind: &str, file: &str) -> Result<bool> {
+        let column = match kind {
+            "poster" => "poster_file",
+            "backdrop" => "backdrop_file",
+            _ => anyhow::bail!("Неизвестный тип обложки: {kind}"),
+        };
+        let result = sqlx::query(&format!(
+            "UPDATE media_items SET {column} = ? WHERE id = ? AND {column} IS NULL"
+        ))
+        .bind(file)
         .bind(id)
         .execute(&self.pool)
         .await

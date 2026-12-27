@@ -1604,8 +1604,9 @@ fn poster_frame_at(duration: Option<u64>) -> Option<u64> {
 }
 
 /// Обложка кадром из самого видео для элементов, которых TMDB не нашёл (или когда ключа нет).
-/// Запускается после enrich_tmdb: элементам, которым TMDB ещё может достать настоящий постер,
-/// кадр не ставим. Элементы с уже готовой обложкой запрос не выбирает вовсе.
+/// Кадр пишется в оба поля: сетка и фон страницы деталей используют `backdrop` (широкий кадр),
+/// `poster` — вертикальная обложка; без TMDB их нет обоих. Запускается после enrich_tmdb:
+/// элементам, которым TMDB ещё может достать настоящие обложки, кадр не ставим.
 async fn enrich_poster_frames(state: &AppState) -> u64 {
     if !crate::ffmpeg::is_ffmpeg_available() {
         return 0;
@@ -1666,16 +1667,35 @@ async fn enrich_poster_frames(state: &AppState) -> u64 {
             }
         }
 
-        match state.db.set_poster_file(&id, &file_name).await {
-            Ok(true) => made += 1,
-            // TMDB успел поставить настоящий постер раньше — кадр не нужен
-            Ok(false) => {
-                let _ = tokio::fs::remove_file(&output).await;
-            }
+        // Оба поля — один файл: кадр 16:9 годится и для сетки, и для фона деталей
+        let poster_taken = match state.db.set_image_file(&id, "poster", &file_name).await {
+            Ok(t) => t,
             Err(e) => {
-                tracing::warn!("Не удалось записать кадр-обложку для {}: {}", id, e);
-                let _ = tokio::fs::remove_file(&output).await;
+                tracing::warn!(
+                    "Не удалось записать кадр-обложку (poster) для {}: {}",
+                    id,
+                    e
+                );
+                false
             }
+        };
+        let backdrop_taken = match state.db.set_image_file(&id, "backdrop", &file_name).await {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(
+                    "Не удалось записать кадр-обложку (backdrop) для {}: {}",
+                    id,
+                    e
+                );
+                false
+            }
+        };
+
+        if poster_taken || backdrop_taken {
+            made += 1;
+        } else {
+            // TMDB успел поставить настоящие обложки раньше — кадр не нужен
+            let _ = tokio::fs::remove_file(&output).await;
         }
     }
 
