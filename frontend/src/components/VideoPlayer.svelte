@@ -1051,7 +1051,7 @@
 
         <button
           onclick={handleFullscreen}
-          class="btn--icon"
+          class="btn--icon controls__fullscreen"
           title={isFullscreen ? 'Выйти из полного экрана' : 'Полный экран'}
         >
           <svg class="icon icon--md" fill="currentColor" viewBox="0 -960 960 960">
@@ -1241,6 +1241,14 @@
 
   .controls__time {
     font-size: var(--text-sm);
+  }
+
+  /* На ТВ плеер и так во весь экран: вебвью/браузер занимает весь дисплей
+     (маркер data-tv из tvMode.ts), кнопка полного экрана бессмысленна */
+  /* stylelint-disable-next-line selector-pseudo-class-no-unknown --
+     :global — легальный синтаксис Svelte: элемент внутри компонента, атрибут на <html> */
+  :global(html[data-tv]) .controls__fullscreen {
+    display: none;
   }
 
   /* ── Выбор аудиодорожки ──────────────────────────────────────── */
