@@ -22,3 +22,4 @@
 - [0011 — Видео перекодирует iGPU (VAAPI), CPU остаётся запасным путём](0011-vaapi-video-encode.md)
 - [0012 — Профиль потока зависит от того, что умеет клиент](0012-client-capabilities.md)
 - [0013 — Абсолютный `tfdt` во фрагментах fMP4](0013-absolute-fragment-times.md)
+- [0014 — Внешний доступ через reverse proxy на роутере, доверие к LAN выключено](0014-public-access-homedomains.md)
