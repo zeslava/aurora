@@ -27,6 +27,8 @@ pub struct Config {
     pub vaapi_device: Option<PathBuf>,
     /// Ключ подписи JWT: JWT_SECRET или сгенерированный и сохранённый рядом с БД
     pub jwt_secret: String,
+    /// SSO-вход через OIDC-провайдер (zid); None — кнопка SSO выключена
+    pub sso: Option<crate::sso::SsoSettings>,
 }
 
 impl Config {
@@ -103,6 +105,29 @@ impl Config {
             _ => load_or_create_jwt_secret(&database_url)?,
         };
 
+        // SSO включается только когда заданы все три ключа; пустой строкой — выключен
+        let env_trimmed = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let sso = match (
+            env_trimmed("SSO_ISSUER"),
+            env_trimmed("SSO_CLIENT_ID"),
+            env_trimmed("SSO_CLIENT_SECRET"),
+        ) {
+            (Some(issuer), Some(client_id), Some(client_secret)) => Some(
+                crate::sso::SsoSettings {
+                    issuer,
+                    client_id,
+                    client_secret,
+                    redirect_uri: env_trimmed("SSO_REDIRECT_URI"),
+                },
+            ),
+            _ => None,
+        };
+
         Ok(Config {
             port,
             media_paths,
@@ -115,6 +140,7 @@ impl Config {
             ffmpeg_max_runs,
             vaapi_device,
             jwt_secret,
+            sso,
         })
     }
 }

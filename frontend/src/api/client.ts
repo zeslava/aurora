@@ -158,6 +158,16 @@ class ApiClient {
     return response.data;
   }
 
+  // SSO-вход через OIDC-провайдер: доступен ли и куда вести браузера
+  async getSsoConfig(): Promise<{ enabled: boolean }> {
+    const response = await this.client.get<{ enabled: boolean }>('/api/auth/sso/config');
+    return response.data;
+  }
+
+  ssoStartUrl(): string {
+    return `${this.baseUrl}/api/auth/sso/start`;
+  }
+
   // Сопряжение устройств (pairing-код)
   async pairStart(): Promise<{ pairing_id: string; code: string }> {
     const response = await this.client.post<{ pairing_id: string; code: string }>('/api/pair/start');

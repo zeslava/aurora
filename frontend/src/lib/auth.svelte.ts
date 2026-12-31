@@ -13,6 +13,11 @@ class Auth {
   }
 
   private async init() {
+    // Вернулись с SSO-колбэка: токен в параметре URL, в history не оставляем
+    if (this.consumeSsoToken()) {
+      this.loading = false;
+      return;
+    }
     // Сначала домашняя сеть — тогда экрана входа нет вовсе.
     // Отказ тут 403, а не 401, так что сохранённый токен не сбрасывается
     if (!(await this.tryLan()) && localStorage.getItem('auth_token')) {
@@ -22,6 +27,20 @@ class Auth {
       apiClient.refreshToken().then((r) => this.apply(r), () => {});
     }
     this.loading = false;
+  }
+
+  /// Разово забирает `sso_token` из URL (редирект с `/api/auth/sso/callback`)
+  private consumeSsoToken(): boolean {
+    const url = new URL(window.location.href);
+    const token = url.searchParams.get('sso_token');
+    if (!token) return false;
+    url.searchParams.delete('sso_token');
+    window.history.replaceState(null, '', url.toString());
+    apiClient.setToken(token);
+    this.isAuthenticated = true;
+    // Имя пользователя доберём продлением: без него в шапке пусто
+    apiClient.refreshToken().then((r) => this.apply(r), () => {});
+    return true;
   }
 
   private apply(response: AuthResponse) {

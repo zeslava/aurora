@@ -52,6 +52,8 @@ pub struct AppState {
     pub pairing: crate::pairing::PairingManager,
     /// Клиент TMDB; None, если не задан TMDB_API_KEY
     pub tmdb: Option<Arc<TmdbClient>>,
+    /// SSO-вход через OIDC (zid); None, если SSO_* не настроены
+    pub sso: Option<Arc<crate::sso::SsoContext>>,
     /// Реестр single-flight guard'ов построения карт сегментов (задачи 1, 2)
     pub segment_flights: Arc<SegmentFlightRegistry>,
     /// Флаги prewarm (задачи 1, 4): занятость прогона и отложенный повтор.
@@ -333,6 +335,10 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/auth/lan", post(lan_login_handler))
         // Сопряжение устройств без клавиатуры: ТВ ещё не авторизован
         .route("/api/pair/start", post(pair_start_handler))
+        // SSO-вход через OIDC-провайдер (zid)
+        .route("/api/auth/sso/config", get(crate::sso::sso_config_handler))
+        .route("/api/auth/sso/start", get(crate::sso::sso_start_handler))
+        .route("/api/auth/sso/callback", get(crate::sso::sso_callback_handler))
         .route("/api/pair/poll", post(pair_poll_handler));
 
     let protected = Router::new()
@@ -3550,6 +3556,7 @@ mod tests {
             ffmpeg_max_runs: crate::transcoder::DEFAULT_MAX_RUNS,
             vaapi_device: None,
             jwt_secret: "test-secret".into(),
+            sso: None,
         };
         let state = AppState {
             config: Arc::new(config),
@@ -3561,6 +3568,7 @@ mod tests {
             scan_jobs: Arc::new(RwLock::new(HashMap::new())),
             pairing: crate::pairing::PairingManager::new(),
             tmdb: None,
+            sso: None,
             segment_flights: Arc::new(SegmentFlightRegistry::default()),
             prewarm_running: Arc::new(AtomicBool::new(false)),
             prewarm_pending: Arc::new(AtomicBool::new(false)),

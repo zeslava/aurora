@@ -1,6 +1,7 @@
 <script lang="ts">
   import { auth } from '../lib/auth.svelte';
   import { navigate } from '../lib/router.svelte';
+  import { apiClient } from '../api/client';
   import TvPairing from '../components/TvPairing.svelte';
 
   type Mode = 'login' | 'register' | 'tv';
@@ -11,12 +12,28 @@
   let confirmPassword = $state('');
   let error = $state('');
   let loading = $state(false);
+  let ssoEnabled = $state(false);
 
   let isRegister = $derived(mode === 'register');
 
   // Из домашней сети вход уже выполнил auth при запуске — сюда попадают только снаружи
   $effect(() => {
     if (auth.isAuthenticated) navigate('/', { replace: true });
+  });
+
+  // Кнопка SSO — только если сервер умеет (SSO_* настроены); ошибку молча глотаем:
+  // без SSO остаётся обычный вход
+  apiClient.getSsoConfig().then((c) => (ssoEnabled = c.enabled), () => {});
+
+  // Сообщение об ошибке SSO приходит редиректом с /api/auth/sso/callback
+  $effect(() => {
+    const url = new URL(window.location.href);
+    const ssoError = url.searchParams.get('sso_error');
+    if (ssoError) {
+      error = ssoError;
+      url.searchParams.delete('sso_error');
+      window.history.replaceState(null, '', url.toString());
+    }
   });
 
   const switchMode = (next: Mode) => {
@@ -147,11 +164,34 @@
               : 'Войти'}
         </button>
       </form>
+
+      {#if ssoEnabled && !isRegister}
+        <div class="sso-sep" aria-hidden="true"><span>или</span></div>
+        <a href={apiClient.ssoStartUrl()} class="btn btn--primary auth-submit">
+          Войти через zid
+        </a>
+      {/if}
     {/if}
   </div>
 </div>
 
 <style>
+  .sso-sep {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+  }
+
+  .sso-sep::before,
+  .sso-sep::after {
+    content: '';
+    flex: 1;
+    height: 1px;
+    background-color: var(--surface);
+  }
+
   .tabs {
     display: flex;
     padding: var(--space-1);

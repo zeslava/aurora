@@ -13,6 +13,7 @@ mod pairing;
 mod scanner;
 mod segments;
 mod server;
+mod sso;
 mod static_files;
 #[cfg(test)]
 mod testkit;
@@ -136,6 +137,15 @@ async fn main() -> Result<()> {
         info!("TMDB: ключ не задан (TMDB_API_KEY), обложки отключены");
     }
 
+    let sso = config
+        .sso
+        .as_ref()
+        .map(|s| Arc::new(sso::SsoContext::new(s.clone())));
+    match &config.sso {
+        Some(s) => info!("SSO: вход через OIDC включён (issuer {})", s.issuer),
+        None => info!("SSO: выключен (задайте SSO_ISSUER, SSO_CLIENT_ID, SSO_CLIENT_SECRET)"),
+    }
+
     let state = AppState {
         config: config_arc.clone(),
         db,
@@ -144,6 +154,7 @@ async fn main() -> Result<()> {
         scan_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
         pairing,
         tmdb,
+        sso,
         segment_flights: Arc::new(server::SegmentFlightRegistry::default()),
         prewarm_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         prewarm_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
