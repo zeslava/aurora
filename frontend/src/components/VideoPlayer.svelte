@@ -1136,8 +1136,9 @@
 
   .player__overlay {
     position: absolute;
-    top: var(--space-4);
-    left: var(--space-4);
+    /* В полном экране с вырезом/индикаторным домом кнопка не должна уезжать под них */
+    top: max(var(--space-4), env(safe-area-inset-top));
+    left: max(var(--space-4), env(safe-area-inset-left));
     transition:
       opacity var(--transition),
       visibility var(--transition);
@@ -1209,6 +1210,14 @@
     inset-inline: 0;
     bottom: 0;
     padding: var(--space-4);
+    /* Панель не должна уезжать под вырез и индикаторный дом в полном экране */
+    /* stylelint-disable-next-line declaration-property-value-allowed-list -- safe-area inset:
+       max() с переменной не проходит правило «padding — только var(--)» */
+    padding-left: max(var(--space-4), env(safe-area-inset-left));
+    /* stylelint-disable-next-line declaration-property-value-allowed-list -- safe-area inset, см. выше */
+    padding-right: max(var(--space-4), env(safe-area-inset-right));
+    /* stylelint-disable-next-line declaration-property-value-allowed-list -- safe-area inset, см. выше */
+    padding-bottom: max(var(--space-4), env(safe-area-inset-bottom));
     background-image: linear-gradient(to top, var(--overlay), transparent);
     opacity: 1;
     transition:
@@ -1380,5 +1389,23 @@
     border: none;
     border-radius: var(--radius-full);
     background-color: var(--text);
+  }
+
+  /* Палец менее точен, чем курсор: на тач-экранах полоса перемотки и бегунок
+     крупнее, чтобы перетаскивание не промахивалось */
+  @media (pointer: coarse) {
+    .range--seek {
+      height: calc(14px * var(--player-scale));
+    }
+
+    .range::-webkit-slider-thumb {
+      width: calc(20px * var(--player-scale));
+      height: calc(20px * var(--player-scale));
+    }
+
+    .range::-moz-range-thumb {
+      width: calc(20px * var(--player-scale));
+      height: calc(20px * var(--player-scale));
+    }
   }
 </style>

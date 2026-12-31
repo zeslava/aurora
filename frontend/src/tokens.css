@@ -142,6 +142,14 @@
   --player-radius-lg: calc(var(--radius-lg) * var(--player-scale));
   --player-audio-drawer-width: calc(var(--audio-drawer-width) * var(--player-scale));
 
+  /* Телефон: масштаб «просмотр с дивана» раздувает контролы плеера так,
+     что они не помещаются в кадр. На узких экранах — базовый масштаб. */
+  @media (max-width: 639px) {
+    :root {
+      --player-scale: 1;
+    }
+  }
+
   /* Слои по глубине. behind — фиксированный кадр под контентом страницы. */
   --z-behind: -1;
   --z-base: 1;
