@@ -1073,7 +1073,19 @@
       onclick={(e) => e.stopPropagation()}
       onkeydown={onAudioDrawerKeydown}
     >
-      <p class="audio-drawer__title">Звук</p>
+      <div class="audio-drawer__head">
+        <p class="audio-drawer__title">Звук</p>
+        <button
+          onclick={closeAudioDrawer}
+          class="btn--icon audio-drawer__close"
+          title="Закрыть"
+          aria-label="Закрыть панель звука"
+        >
+          <svg class="icon icon--md" fill="currentColor" viewBox="0 -960 960 960">
+            <path d="M256-200l-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z" />
+          </svg>
+        </button>
+      </div>
       <ul class="audio-drawer__list" bind:this={audioListEl}>
         {#each audioTracks as track (track.index)}
           <li>
@@ -1315,10 +1327,23 @@
     }
   }
 
-  .audio-drawer__title {
+  .audio-drawer__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
     margin-bottom: var(--space-3);
+  }
+
+  .audio-drawer__title {
     font-size: var(--text-lg);
     font-weight: var(--weight-semibold);
+  }
+
+  /* Крестик закрытия: на мобильном клавиатуры Escape нет, а таймер автоскрытия
+     — не управление. Паддинг — чтобы палец попадал в цель */
+  .audio-drawer__close {
+    padding: var(--space-2);
   }
 
   /* Список занимает остаток высоты drawer'а и скроллится: длинные подписи и
