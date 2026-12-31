@@ -1252,6 +1252,23 @@
     font-size: var(--text-sm);
   }
 
+  /* Телефон: панель во всю ширину кадра — зазоры компактные, таймкод убран
+     (позиция и длительность читается по полосе перемотки), кнопка аудио
+     ужата, чтобы «во весь экран» вмещалась рядом */
+  @media (max-width: 639px), (max-height: 500px) {
+    .controls__group {
+      gap: var(--space-3);
+    }
+
+    .controls__time {
+      display: none;
+    }
+
+    .audio-menu__toggle {
+      padding: var(--space-2) var(--space-3);
+    }
+  }
+
   /* На ТВ плеер и так во весь экран: вебвью/браузер занимает весь дисплей
      (маркер data-tv из tvMode.ts), кнопка полного экрана бессмысленна */
   /* stylelint-disable-next-line selector-pseudo-class-no-unknown --
